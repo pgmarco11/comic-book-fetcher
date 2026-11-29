@@ -121,6 +121,13 @@ final class TCS_Stripe_Membership {
 
             $user_id = (int) $owner;
 
+            error_log(sprintf(
+                'TCS Stripe membership event: %s; User: %d; Subscription: %s',
+                $event->type,
+                $user_id,
+                $subscription->id
+            ));
+
             if (!get_userdata($user_id)) {
                 return new WP_REST_Response([
                     'received' => true,
@@ -241,6 +248,11 @@ final class TCS_Stripe_Membership {
                 ['status' => 503]
             );
         }
+
+        error_log(sprintf(
+            'TCS Stripe membership synchronization completed. User: %d',
+            $user_id
+        ));
 
         return new WP_REST_Response(['received' => true], 200);
     }

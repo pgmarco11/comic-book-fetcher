@@ -34,7 +34,22 @@ final class TCS_Premium_Activation {
 
         wp_cache_delete($user_id, 'user_meta');
 
-        // Only reads membership status. The webhook grants access.
+        $saved = get_user_meta(
+            $user_id,
+            '_tcs_stripe_test_checkout',
+            true
+        );
+        
+        $session_id = '';
+        
+        if (
+            is_array($saved)
+            && ($saved['state'] ?? '') === 'created'
+            && is_string($saved['session_id'] ?? null)
+        ) {
+            $session_id = $saved['session_id'];
+        }
+
         wp_send_json_success([
             'premium' => tcs_user_has_premium($user_id),
         ]);
