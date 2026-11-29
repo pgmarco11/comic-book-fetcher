@@ -180,11 +180,12 @@ final class TCS_Premium_Checkout_Sessions {
                                 ]
                             );
                         } catch (\Stripe\Exception\InvalidRequestException $error) {
-                            error_log(
-                                'TCS Stripe checkout request rejected. '
-                                . 'Attempt: ' . $saved['attempt']
-                                . '; Stripe code: ' . $error->getStripeCode()
-                            );
+                            error_log(sprintf(
+                                'TCS Stripe checkout rejected. User: %d; Attempt: %s; Stripe code: %s',
+                                $user_id,
+                                $saved['attempt'],
+                                $error->getStripeCode() ?? 'unknown'
+                            ));
                         
                             throw new RuntimeException(
                                 'Checkout is temporarily unavailable. Please contact support if the problem continues.',
