@@ -110,13 +110,14 @@ final class TCS_Premium_Checkout_Recovery {
             </p>
 
             <?php if (
-                isset($_GET['reviewed'])
-                && $_GET['reviewed'] === '1'
+                isset($_GET['recovered'])
+                && $_GET['recovered'] === '1'
             ) : ?>
 
                 <div class="notice notice-success">
                     <p>
-                        Checkout reconciliation review recorded successfully.
+                        The rejected checkout was retired successfully.
+                        The member can now start a new checkout.
                     </p>
                 </div>
 
@@ -523,6 +524,37 @@ final class TCS_Premium_Checkout_Recovery {
         ));
     }
 
+    private static function validate_reviewed_requests(
+        array $saved,
+        string $evidence
+    ): void {
+        preg_match_all(
+            '/\breq_[A-Za-z0-9]+\b/',
+            $evidence,
+            $matches
+        );
+    
+        $reviewed_requests = array_unique($matches[0]);
+    
+        foreach ($saved['submission_history'] as $submission) {
+            $request_id = $submission['request_id'] ?? '';
+    
+            if (
+                !is_string($request_id)
+                || $request_id === ''
+                || !in_array(
+                    $request_id,
+                    $reviewed_requests,
+                    true
+                )
+            ) {
+                throw new RuntimeException(
+                    'Every recorded Stripe request must be included in the reconciliation evidence.'
+                );
+            }
+        }
+    }
+
     private static function validate_submission_history(
         array $saved
     ): void {
@@ -664,6 +696,11 @@ final class TCS_Premium_Checkout_Recovery {
 
                     self::validate_submission_history($saved);
 
+                    self::validate_reviewed_requests(
+                        $saved,
+                        $evidence
+                    );
+                    
                     $lock->assert_owned();
     
                     self::reconcile(
@@ -751,14 +788,6 @@ final class TCS_Premium_Checkout_Recovery {
                         $audit,
                         $lock
                     );
-
-                    error_log(sprintf(
-                        'TCS Stripe reconciliation reviewed. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
-                        get_current_user_id(),
-                        $user_id,
-                        $saved['attempt'],
-                        $audit_id
-                    ));
                 }
             );
     
@@ -783,7 +812,7 @@ final class TCS_Premium_Checkout_Recovery {
                 [
                     'page' => 'tcs-checkout-recovery',
                     'user_id' => $user_id,
-                    'reviewed' => '1',
+                    'recovered' => '1',
                 ],
                 admin_url('tools.php')
             )
