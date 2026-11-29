@@ -570,30 +570,76 @@ final class TCS_Premium_Checkout_Recovery {
             );
         }
     
+        $latest_revision = $saved['submission_revision'] ?? '';
+    
+        if (
+            !is_string($latest_revision)
+            || !wp_is_uuid($latest_revision, 4)
+            || !isset($history[$latest_revision])
+        ) {
+            throw new RuntimeException(
+                'The latest checkout submission could not be verified.'
+            );
+        }
+    
+        $expected_key = 'tcs-checkout-' . $saved['attempt'];
+    
         foreach ($history as $revision => $submission) {
+    
             if (
-                !is_array($submission)
+                !is_string($revision)
+                || !wp_is_uuid($revision, 4)
+                || !is_array($submission)
                 || ($submission['attempt'] ?? null)
                     !== $saved['attempt']
                 || ($submission['submission_revision'] ?? null)
                     !== $revision
                 || ($submission['idempotency_key'] ?? null)
-                    !== 'tcs-checkout-' . $saved['attempt']
+                    !== $expected_key
             ) {
                 throw new RuntimeException(
                     'Checkout submission evidence is inconsistent.'
                 );
             }
     
+            $request_id = $submission['request_id'] ?? '';
+    
             if (
-                ($submission['outcome'] ?? '') !==
-                    'invalid_request_response'
-                || empty($submission['request_id'])
+                ($submission['outcome'] ?? '')
+                    !== 'invalid_request_response'
+                || !is_string($request_id)
+                || !preg_match('/^req_[A-Za-z0-9]+$/D', $request_id)
+                || ($submission['http_status'] ?? null) !== 400
+                || !empty($submission['session_id'])
             ) {
                 throw new RuntimeException(
                     'An earlier Stripe submission requires further reconciliation.'
                 );
             }
+    
+            $submitted_at = $submission['submitted_at'] ?? 0;
+            $recorded_at = $submission['recorded_at'] ?? 0;
+    
+            if (
+                !is_int($submitted_at)
+                || !is_int($recorded_at)
+                || $submitted_at < $saved['created']
+                || $recorded_at < $submitted_at
+                || $recorded_at > time()
+            ) {
+                throw new RuntimeException(
+                    'Checkout submission timestamps could not be verified.'
+                );
+            }
+        }
+    
+        if (
+            ($history[$latest_revision]['submitted_at'] ?? 0)
+                < ($saved['last_submitted_at'] ?? 0)
+        ) {
+            throw new RuntimeException(
+                'The latest submission history is incomplete.'
+            );
         }
     }
 
