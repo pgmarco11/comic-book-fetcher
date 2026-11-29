@@ -94,7 +94,41 @@ final class TCS_Premium_Checkout_Sessions {
                         );
                     }
 
+                    if (
+                        !in_array(
+                            $state,
+                            [
+                                self::STATE_PREPARED,
+                                self::STATE_SUBMITTED,
+                                self::STATE_CREATED,
+                            ],
+                            true
+                        )
+                    ) {
+                        throw new RuntimeException(
+                            'The saved checkout state needs administrator review.',
+                            503
+                        );
+                    }
+
                     $state = $saved['state'] ?? self::STATE_SUBMITTED;
+
+                    if (
+                        !is_string($saved['session_id'])
+                        || (
+                            $state === self::STATE_CREATED
+                            && $saved['session_id'] === ''
+                        )
+                        || (
+                            $state === self::STATE_PREPARED
+                            && $saved['session_id'] !== ''
+                        )
+                    ) {
+                        throw new RuntimeException(
+                            'The saved checkout state is inconsistent and needs administrator review.',
+                            503
+                        );
+                    }
 
                     $lock->assert_owned();
 
