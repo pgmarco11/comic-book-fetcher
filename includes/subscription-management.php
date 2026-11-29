@@ -411,6 +411,17 @@ final class TCS_Subscription_Management {
                     <?php endif; ?>
                 </div>
             <?php endforeach; ?>
+
+            <?php if (!$premium) : ?>
+            <p class="tcs-membership-upgrade">
+                <a
+                    class="btn tcs-membership-billing"
+                    href="<?php echo esc_url(home_url('/membership/')); ?>"
+                >
+                    View plans
+                </a>
+            </p>
+        <?php endif; ?>
     
             <?php if ($can_upgrade) : ?>
                 <p class="tcs-membership-upgrade">

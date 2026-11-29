@@ -520,12 +520,10 @@ class TCS_Collection_Inventory_View {
                 <?php endif; ?>
             </div>
     
-            <?php if ($at_limit) : ?>
-                <a class="tci-button tci-button-primary"
-                   href="<?php echo esc_url(home_url('/membership/')); ?>">
+            <a class="tci-button tci-button-primary"
+                href="<?php echo esc_url(home_url('/membership/')); ?>">
                     <?php esc_html_e('View Premium plans', 'comic-books-fetcher'); ?>
-                </a>
-            <?php endif; ?>
+            </a>
         </div>
         <?php
     
