@@ -110,14 +110,16 @@ final class TCS_Premium_Checkout_Recovery {
             </p>
 
             <?php if (
-                isset($_GET['recovered'])
-                && $_GET['recovered'] === '1'
+                isset($_GET['reviewed'])
+                && $_GET['reviewed'] === '1'
             ) : ?>
+
                 <div class="notice notice-success">
                     <p>
-                        Checkout attempt retired successfully.
+                        Checkout reconciliation review recorded successfully.
                     </p>
                 </div>
+
             <?php endif; ?>
 
             <form method="get">
@@ -620,8 +622,8 @@ final class TCS_Premium_Checkout_Recovery {
                     /*
                     * Update the audit following successful retirement.
                     */
-                    $audit['result'] = 'retired';
-                    $audit['retired_at'] = time();
+                    $audit['result'] = 'reconciliation_reviewed';
+                    $audit['reconciled_at'] = time();
                     
                     if (
                         !update_metadata_by_mid(
@@ -631,12 +633,12 @@ final class TCS_Premium_Checkout_Recovery {
                         )
                     ) {
                         throw new RuntimeException(
-                            'Checkout retired, but the final audit update failed.'
+                            'The reconciliation audit could not be updated.'
                         );
                     }
 
                     error_log(sprintf(
-                        'TCS Stripe checkout retired. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
+                        'TCS Stripe reconciliation reviewed. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
                         get_current_user_id(),
                         $user_id,
                         $saved['attempt'],
@@ -666,7 +668,7 @@ final class TCS_Premium_Checkout_Recovery {
                 [
                     'page' => 'tcs-checkout-recovery',
                     'user_id' => $user_id,
-                    'recovered' => '1',
+                    'reviewed' => '1',
                 ],
                 admin_url('tools.php')
             )
