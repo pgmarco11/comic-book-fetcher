@@ -75,9 +75,7 @@ final class TCS_Premium_Checkout_Sessions {
                             ],
                         ];
 
-                        $saved['state'] = self::STATE_SUBMITTED;
-                        
-                        // Persist the attempt before contacting Stripe.
+                        // Persist the prepared checkout attempt.
                         self::save($user_id, $saved, $lock);
                     }
 
@@ -95,6 +93,8 @@ final class TCS_Premium_Checkout_Sessions {
                             503
                         );
                     }
+
+                    $state = $saved['state'] ?? self::STATE_SUBMITTED;
 
                     $lock->assert_owned();
 
@@ -115,6 +115,14 @@ final class TCS_Premium_Checkout_Sessions {
                                 409
                             );
                         }
+
+                        if ($state === self::STATE_PREPARED) {
+                            $saved['state'] = self::STATE_SUBMITTED;
+                        
+                            self::save($user_id, $saved, $lock);
+                        }
+                        
+                        $lock->assert_owned();
 
                         try {
                             $session = $stripe->checkout->sessions->create(
@@ -281,13 +289,20 @@ final class TCS_Premium_Checkout_Sessions {
                 503
             );
         }
+
+        $expected_interval = match ($interval) {
+            'monthly' => 'month',
+            'annual'  => 'year',
+            default   => null,
+        };
     
         if (
-            $price->active !== true
+            $expected_interval === null
+            || $price->active !== true
             || $price->livemode !== false
             || $price->type !== 'recurring'
             || !isset($price->recurring->interval)
-            || $price->recurring->interval !== $interval
+            || $price->recurring->interval !== $expected_interval
             || (int) $price->recurring->interval_count !== 1
         ) {
             error_log(
