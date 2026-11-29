@@ -94,6 +94,8 @@ final class TCS_Premium_Checkout_Sessions {
                         );
                     }
 
+                    $state = $saved['state'] ?? self::STATE_SUBMITTED;
+
                     if (
                         !in_array(
                             $state,
@@ -110,8 +112,6 @@ final class TCS_Premium_Checkout_Sessions {
                             503
                         );
                     }
-
-                    $state = $saved['state'] ?? self::STATE_SUBMITTED;
 
                     if (
                         !is_string($saved['session_id'])
@@ -151,6 +151,19 @@ final class TCS_Premium_Checkout_Sessions {
                         }
 
                         if ($state === self::STATE_PREPARED) {
+                            self::assert_no_subscription($user_id);
+                        
+                            if (
+                                ($saved['interval'] ?? '') !== $interval
+                                || ($saved['price_id'] ?? '') !== $price_id
+                                || ($saved['params']['line_items'][0]['price'] ?? '') !== $price_id
+                            ) {
+                                self::clear($user_id, $lock);
+                                continue;
+                            }
+                        
+                            self::validate_price($stripe, $price_id, $interval);
+                        
                             $saved['state'] = self::STATE_SUBMITTED;
                         
                             self::save($user_id, $saved, $lock);
