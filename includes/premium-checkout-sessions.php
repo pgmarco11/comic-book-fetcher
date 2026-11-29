@@ -3,6 +3,9 @@ defined('ABSPATH') || exit;
 
 final class TCS_Premium_Checkout_Sessions {
     private const META = '_tcs_stripe_test_checkout';
+    private const STATE_PREPARED = 'prepared';
+    private const STATE_SUBMITTED = 'submitted';
+    private const STATE_CREATED = 'created';
 
     public static function start(
         int $user_id,
@@ -17,6 +20,7 @@ final class TCS_Premium_Checkout_Sessions {
             static function (
                 TCS_Collection_Import_Lock $lock
             ) use ($user_id, $interval, $price_id): array {
+
                 $stripe = TCS_Subscription_Management::client();
 
                 for ($pass = 0; $pass < 3; $pass++) {
@@ -42,6 +46,7 @@ final class TCS_Premium_Checkout_Sessions {
                         $saved = [
                             'attempt' => wp_generate_uuid4(),
                             'created' => time(),
+                            'state' => self::STATE_PREPARED,
                             'interval' => $interval,
                             'price_id' => $price_id,
                             'session_id' => '',
@@ -70,6 +75,8 @@ final class TCS_Premium_Checkout_Sessions {
                             ],
                         ];
 
+                        $saved['state'] = self::STATE_SUBMITTED;
+                        
                         // Persist the attempt before contacting Stripe.
                         self::save($user_id, $saved, $lock);
                     }
@@ -146,6 +153,8 @@ final class TCS_Premium_Checkout_Sessions {
 
                     if ($saved['session_id'] === '') {
                         $saved['session_id'] = $session->id;
+                        $saved['state'] = self::STATE_CREATED;
+                    
                         self::save($user_id, $saved, $lock);
                     }
 
