@@ -4,11 +4,31 @@ defined('ABSPATH') || exit;
 
 final class TCS_Premium_Checkout_Recovery {
 
+    private const META = '_tcs_stripe_test_checkout';
+
     public static function register(): void {
         add_action(
             'admin_menu',
             [self::class, 'register_menu']
         );
+
+        add_action(
+            'admin_post_tcs_recover_checkout',
+            [self::class, 'recover']
+        );
+    }
+
+    private static function authorize(): void {
+        if (
+            !current_user_can('manage_options')
+            || wp_get_environment_type() !== 'local'
+        ) {
+            wp_die(
+                'Administrator access required.',
+                '',
+                ['response' => 403]
+            );
+        }
     }
 
     public static function register_menu(): void {
@@ -25,24 +45,597 @@ final class TCS_Premium_Checkout_Recovery {
         );
     }
 
+    private static function get_checkout(
+        int $user_id
+    ): array {
+        wp_cache_delete($user_id, 'user_meta');
+
+        $saved = get_user_meta(
+            $user_id,
+            self::META,
+            true
+        );
+
+        return is_array($saved) ? $saved : [];
+    }
+
+    private static function fingerprint(
+        array $saved
+    ): string {
+        return hash_hmac(
+            'sha256',
+            serialize($saved),
+            wp_salt('nonce')
+        );
+    }
+
+    private static function eligible(
+        array $saved
+    ): bool {
+        return (
+            ($saved['state'] ?? 'submitted') === 'submitted'
+            && ($saved['session_id'] ?? null) === ''
+            && is_string($saved['attempt'] ?? null)
+            && wp_is_uuid($saved['attempt'], 4)
+            && is_int($saved['created'] ?? null)
+            && $saved['created'] > 0
+            && $saved['created'] <= time()
+        );
+    }
+
     public static function render(): void {
-        if (
-            !current_user_can('manage_options')
-            || wp_get_environment_type() !== 'local'
-        ) {
-            wp_die('Administrator access required.');
-        }
+        self::authorize();
+
+        $user_id = isset($_GET['user_id'])
+            && is_string($_GET['user_id'])
+            ? absint($_GET['user_id'])
+            : 0;
+
+        $user = $user_id
+            ? get_userdata($user_id)
+            : false;
+
+        $saved = $user
+            ? self::get_checkout($user_id)
+            : [];
 
         ?>
         <div class="wrap">
+
             <h1>Checkout Recovery</h1>
 
             <p>
                 Review unresolved Stripe sandbox checkout
                 attempts before authorizing recovery.
             </p>
+
+            <?php if (
+                isset($_GET['recovered'])
+                && $_GET['recovered'] === '1'
+            ) : ?>
+                <div class="notice notice-success">
+                    <p>
+                        Checkout attempt retired successfully.
+                    </p>
+                </div>
+            <?php endif; ?>
+
+            <form method="get">
+
+                <input
+                    type="hidden"
+                    name="page"
+                    value="tcs-checkout-recovery"
+                >
+
+                <label for="tcs-checkout-user">
+                    WordPress User ID
+                </label>
+
+                <input
+                    type="number"
+                    name="user_id"
+                    id="tcs-checkout-user"
+                    min="1"
+                    value="<?php echo esc_attr($user_id ?: ''); ?>"
+                    required
+                >
+
+                <?php submit_button(
+                    'Find Checkout',
+                    'secondary',
+                    'submit',
+                    false
+                ); ?>
+
+            </form>
+
+            <?php if ($user_id && !$user) : ?>
+
+                <p>User not found.</p>
+
+            <?php elseif ($user_id && !$saved) : ?>
+
+                <p>No saved checkout was found.</p>
+
+            <?php elseif ($saved) : ?>
+
+                <?php
+                $details = [
+                    'User' => $user->user_login,
+                    'User ID' => $user_id,
+                    'Attempt ID' => $saved['attempt'] ?? '',
+                    'State' => $saved['state'] ?? 'Legacy / unresolved',
+                    'Billing interval' => $saved['interval'] ?? '',
+                    'Price ID' => $saved['price_id'] ?? '',
+                    'Session ID' => $saved['session_id'] ?? '',
+                    'Created' => !empty($saved['created'])
+                        ? wp_date(
+                            'F j, Y g:i a',
+                            (int) $saved['created']
+                        )
+                        : 'Unknown',
+                    'Last submitted' => !empty($saved['last_submitted_at'])
+                        ? wp_date(
+                            'F j, Y g:i a',
+                            (int) $saved['last_submitted_at']
+                        )
+                        : 'Unknown',
+                ];
+                ?>
+
+                <h2>Saved Checkout</h2>
+
+                <table class="widefat striped">
+                    <tbody>
+
+                        <?php foreach (
+                            $details as $label => $value
+                        ) : ?>
+
+                            <tr>
+                                <th scope="row">
+                                    <?php echo esc_html($label); ?>
+                                </th>
+
+                                <td>
+                                    <?php echo esc_html(
+                                        is_scalar($value)
+                                            ? (string) $value
+                                            : 'Invalid'
+                                    ); ?>
+                                </td>
+                            </tr>
+
+                        <?php endforeach; ?>
+
+                    </tbody>
+                </table>
+
+                <p>
+                    <a
+                        class="button button-secondary"
+                        href="https://dashboard.stripe.com/test/logs"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        Review Stripe Request Logs
+                    </a>
+                </p>
+
+                <?php if (self::eligible($saved)) : ?>
+
+                    <h2>Confirmed Rejection Review</h2>
+
+                    <p>
+                        Review the complete Stripe request history
+                        for this attempt. Do not proceed if any
+                        request outcome remains uncertain.
+                    </p>
+
+                    <p>
+                        Idempotency key:
+                        <code><?php echo esc_html(
+                            'tcs-checkout-' . $saved['attempt']
+                        ); ?></code>
+                    </p>
+
+                    <form
+                        method="post"
+                        action="<?php echo esc_url(
+                            admin_url('admin-post.php')
+                        ); ?>"
+                    >
+
+                        <input
+                            type="hidden"
+                            name="action"
+                            value="tcs_recover_checkout"
+                        >
+
+                        <input
+                            type="hidden"
+                            name="user_id"
+                            value="<?php echo esc_attr($user_id); ?>"
+                        >
+
+                        <input
+                            type="hidden"
+                            name="fingerprint"
+                            value="<?php echo esc_attr(
+                                self::fingerprint($saved)
+                            ); ?>"
+                        >
+
+                        <?php wp_nonce_field(
+                            'tcs_recover_checkout_' . $user_id
+                        ); ?>
+
+                        <p>
+                            <label for="tcs-recovery-evidence">
+                                Stripe request reference and
+                                reconciliation notes
+                            </label>
+                        </p>
+
+                        <textarea
+                            id="tcs-recovery-evidence"
+                            name="evidence"
+                            rows="5"
+                            class="large-text"
+                            maxlength="2000"
+                            required
+                        ></textarea>
+
+                        <p>
+                            <label>
+                                <input
+                                    type="checkbox"
+                                    name="confirmed"
+                                    value="1"
+                                    required
+                                >
+
+                                I reviewed the complete request
+                                history and confirmed that no
+                                Checkout Session or subscription
+                                was created by this attempt.
+                            </label>
+                        </p>
+
+                        <?php submit_button(
+                            'Recover Confirmed Rejected Checkout',
+                            'secondary'
+                        ); ?>
+
+                    </form>
+
+                <?php else : ?>
+
+                    <div class="notice notice-warning inline">
+                        <p>
+                            This checkout is not eligible for
+                            rejected-attempt recovery.
+                        </p>
+                    </div>
+
+                <?php endif; ?>
+
+            <?php endif; ?>
+
         </div>
         <?php
+    }
+
+    private static function reconcile(
+        int $user_id,
+        array $saved,
+        TCS_Collection_Import_Lock $lock
+    ): void {
+        $stripe = TCS_Subscription_Management::client();
+    
+        $site_id = TCS_Stripe_Membership::site_id();
+    
+        $lock->assert_owned();
+    
+        // Check subscriptions already recorded in WordPress.
+        if (
+            TCS_Subscription_Management::has_subscription(
+                $user_id
+            )
+        ) {
+            throw new RuntimeException(
+                'An existing subscription was found. Recovery is blocked.'
+            );
+        }
+    
+        /*
+         * Check Stripe directly for Checkout Sessions.
+         *
+         * Include a small allowance for differences
+         * between the WordPress and Stripe clocks.
+         */
+        $sessions = $stripe->checkout->sessions->all([
+            'created' => [
+                'gte' => max(
+                    0,
+                    $saved['created'] - 300
+                ),
+            ],
+            'limit' => 100,
+        ]);
+    
+        foreach (
+            $sessions->autoPagingIterator()
+            as $session
+        ) {
+            $lock->assert_owned();
+    
+            if ($session->livemode !== false) {
+                throw new RuntimeException(
+                    'Unexpected Stripe environment.'
+                );
+            }
+    
+            $owner_matches = (
+                (string) (
+                    $session->metadata->wp_user_id ?? ''
+                ) === (string) $user_id
+            );
+    
+            $reference_matches = (
+                (string) (
+                    $session->client_reference_id ?? ''
+                ) === (string) $user_id
+            );
+    
+            $site_matches = (
+                (string) (
+                    $session->metadata->tcs_site_id ?? ''
+                ) === $site_id
+            );
+    
+            if (
+                $site_matches
+                && ($owner_matches || $reference_matches)
+            ) {
+                throw new RuntimeException(
+                    'A corresponding Stripe Checkout Session was found. Recovery requires further review.'
+                );
+            }
+        }
+    
+        // Check subscription records directly in Stripe.
+        $subscriptions = $stripe->subscriptions->all([
+            'status' => 'all',
+            'limit' => 100,
+        ]);
+    
+        foreach (
+            $subscriptions->autoPagingIterator()
+            as $subscription
+        ) {
+            $lock->assert_owned();
+    
+            if ($subscription->livemode !== false) {
+                throw new RuntimeException(
+                    'Unexpected Stripe environment.'
+                );
+            }
+    
+            $owner_matches = (
+                (string) (
+                    $subscription->metadata->wp_user_id ?? ''
+                ) === (string) $user_id
+            );
+    
+            if (!$owner_matches) {
+                continue;
+            }
+    
+            if (
+                (string) (
+                    $subscription->metadata->tcs_site_id ?? ''
+                ) !== $site_id
+            ) {
+                continue;
+            }
+    
+            if (
+                !in_array(
+                    $subscription->status,
+                    ['canceled', 'incomplete_expired'],
+                    true
+                )
+                || (int) $subscription->created
+                    >= $saved['created'] - 300
+            ) {
+                throw new RuntimeException(
+                    'A corresponding Stripe subscription was found. Recovery is blocked.'
+                );
+            }
+        }
+    
+        $lock->assert_owned();
+    }
+
+    public static function recover(): void {
+        self::authorize();
+    
+        if (
+            ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'
+        ) {
+            wp_die(
+                'Use the checkout recovery form.',
+                '',
+                ['response' => 405]
+            );
+        }
+    
+        $user_id = isset($_POST['user_id'])
+            && is_string($_POST['user_id'])
+            ? absint($_POST['user_id'])
+            : 0;
+    
+        if (!$user_id || !get_userdata($user_id)) {
+            wp_die(
+                'The selected user is invalid.',
+                '',
+                ['response' => 400]
+            );
+        }
+    
+        check_admin_referer(
+            'tcs_recover_checkout_' . $user_id
+        );
+    
+        $fingerprint = isset($_POST['fingerprint'])
+            && is_string($_POST['fingerprint'])
+            ? sanitize_text_field(
+                wp_unslash($_POST['fingerprint'])
+            )
+            : '';
+    
+        $evidence = isset($_POST['evidence'])
+            && is_string($_POST['evidence'])
+            ? sanitize_textarea_field(
+                wp_unslash($_POST['evidence'])
+            )
+            : '';
+    
+        if (
+            $fingerprint === ''
+            || $evidence === ''
+            || strlen($evidence) > 2000
+            || ($_POST['confirmed'] ?? '') !== '1'
+        ) {
+            wp_die(
+                'Complete the Stripe reconciliation review before proceeding.',
+                '',
+                ['response' => 400]
+            );
+        }
+    
+        /*
+         * Reconciliation and retirement must occur within
+         * the same lock used by the checkout workflow.
+         */
+        $lock = new TCS_Collection_Import_Lock(
+            'stripe-membership:' . $user_id
+        );
+    
+        try {
+            $lock->run(
+                static function (
+                    TCS_Collection_Import_Lock $lock
+                ) use (
+                    $user_id,
+                    $fingerprint,
+                    $evidence
+                ): void {
+                    $saved = self::get_checkout($user_id);
+    
+                    if (
+                        !$saved
+                        || !self::eligible($saved)
+                    ) {
+                        throw new RuntimeException(
+                            'This checkout is not eligible for recovery.'
+                        );
+                    }
+    
+                    if (
+                        !hash_equals(
+                            self::fingerprint($saved),
+                            $fingerprint
+                        )
+                    ) {
+                        throw new RuntimeException(
+                            'The checkout changed after your review. Review it again.'
+                        );
+                    }
+    
+                    self::reconcile(
+                        $user_id,
+                        $saved,
+                        $lock
+                    );
+    
+                    $lock->assert_owned();
+    
+                    /*
+                     * Record the administrator's review
+                     * before any metadata change.
+                     */
+                    $audit = [
+                        'administrator_id' =>
+                            get_current_user_id(),
+                        'user_id' => $user_id,
+                        'attempt' => $saved['attempt'],
+                        'reviewed_at' => time(),
+                        'evidence' => $evidence,
+                        'result' => 'reconciliation_reviewed',
+                    ];
+    
+                    $audit_id = add_user_meta(
+                        $user_id,
+                        '_tcs_checkout_recovery_audit',
+                        $audit,
+                        false
+                    );
+    
+                    if (!$audit_id) {
+                        throw new RuntimeException(
+                            'The recovery audit could not be saved.'
+                        );
+                    }
+    
+                    /*
+                     * Retire only this exact reviewed record.
+                     * Do not modify membership entitlement data.
+                     */
+                    $lock->assert_owned();
+    
+                    // A submitted attempt is never retired automatically.
+                    // Confirmed recovery must use the site's reviewed
+                    // retirement workflow.
+                    error_log(sprintf(
+                        'TCS Stripe reconciliation reviewed. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
+                        get_current_user_id(),
+                        $user_id,
+                        $saved['attempt'],
+                        $audit_id
+                    ));
+                }
+            );
+    
+        } catch (\Throwable $error) {
+            error_log(
+                'TCS checkout recovery review failed. Type: '
+                . get_class($error)
+            );
+    
+            wp_die(
+                'Checkout recovery could not be completed. Review the saved attempt and Stripe records.',
+                'Checkout Recovery',
+                [
+                    'response' => 409,
+                    'back_link' => true,
+                ]
+            );
+        }
+    
+        wp_safe_redirect(
+            add_query_arg(
+                [
+                    'page' => 'tcs-checkout-recovery',
+                    'user_id' => $user_id,
+                ],
+                admin_url('tools.php')
+            )
+        );
+    
+        exit;
     }
 }
 

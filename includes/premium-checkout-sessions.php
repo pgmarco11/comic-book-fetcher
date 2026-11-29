@@ -169,6 +169,13 @@ final class TCS_Premium_Checkout_Sessions {
                             self::save($user_id, $saved, $lock);
                         }
                         
+                        // Record each submission so administrator reviews
+                        // become invalid if checkout is retried.
+                        $saved['submission_revision'] = wp_generate_uuid4();
+                        $saved['last_submitted_at'] = time();
+
+                        self::save($user_id, $saved, $lock);
+
                         $lock->assert_owned();
 
                         try {
