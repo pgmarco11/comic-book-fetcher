@@ -31,6 +31,8 @@ final class TCS_Premium_Checkout_Sessions {
                     if ($saved === '') {
                         self::assert_no_subscription($user_id);
 
+                        self::validate_price($stripe, $price_id, $interval);
+
                         $owner = [
                             'wp_user_id' => (string) $user_id,
                             'tcs_site_id' =>
@@ -107,13 +109,37 @@ final class TCS_Premium_Checkout_Sessions {
                             );
                         }
 
-                        $session = $stripe->checkout->sessions->create(
-                            $saved['params'],
-                            [
-                                'idempotency_key' =>
-                                    'tcs-checkout-' . $saved['attempt'],
-                            ]
-                        );
+                        try {
+                            $session = $stripe->checkout->sessions->create(
+                                $saved['params'],
+                                [
+                                    'idempotency_key' =>
+                                        'tcs-checkout-' . $saved['attempt'],
+                                ]
+                            );
+                        } catch (\Stripe\Exception\InvalidRequestException $error) {
+                            error_log(
+                                'TCS Stripe checkout request rejected. '
+                                . 'Attempt: ' . $saved['attempt']
+                                . '; Stripe code: ' . $error->getStripeCode()
+                            );
+                        
+                            throw new RuntimeException(
+                                'Checkout is temporarily unavailable. Please contact support if the problem continues.',
+                                503
+                            );
+                        } catch (\Stripe\Exception\ApiErrorException $error) {
+                            error_log(
+                                'TCS Stripe checkout API error. '
+                                . 'Attempt: ' . $saved['attempt']
+                                . '; Stripe code: ' . $error->getStripeCode()
+                            );
+                        
+                            throw new RuntimeException(
+                                'Checkout could not be confirmed. Please try again.',
+                                503
+                            );
+                        }
                     }
 
                     self::validate($session, $user_id);
@@ -224,6 +250,48 @@ final class TCS_Premium_Checkout_Sessions {
             }
         );
     }
+
+    private static function validate_price(
+        \Stripe\StripeClient $stripe,
+        string $price_id,
+        string $interval
+    ): void {
+        try {
+            $price = $stripe->prices->retrieve(
+                $price_id,
+                []
+            );
+        } catch (\Stripe\Exception\InvalidRequestException $error) {
+            error_log(
+                'TCS Stripe price validation failed: '
+                . $error->getMessage()
+            );
+    
+            throw new RuntimeException(
+                'The selected membership plan is temporarily unavailable. Please try again later.',
+                503
+            );
+        }
+    
+        if (
+            $price->active !== true
+            || $price->livemode !== false
+            || $price->type !== 'recurring'
+            || !isset($price->recurring->interval)
+            || $price->recurring->interval !== $interval
+            || (int) $price->recurring->interval_count !== 1
+        ) {
+            error_log(
+                'TCS Stripe membership price configuration is invalid.'
+            );
+    
+            throw new RuntimeException(
+                'The selected membership plan is temporarily unavailable. Please try again later.',
+                503
+            );
+        }
+    }
+
 
     private static function assert_no_subscription(
         int $user_id
