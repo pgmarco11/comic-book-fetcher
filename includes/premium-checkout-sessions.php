@@ -138,11 +138,23 @@ final class TCS_Premium_Checkout_Sessions {
                             []
                         );
                     } else {
-                        // Avoid replaying an unresolved request after
-                        // Stripe's idempotency-retention window.
+                        // Prepared attempts have never been submitted.
+                        // An old prepared attempt can safely be rebuilt.
                         if (
-                            time() - $saved['created']
-                            >= 23 * HOUR_IN_SECONDS
+                            $state === self::STATE_PREPARED
+                            && time() - $saved['created']
+                                >= 23 * HOUR_IN_SECONDS
+                        ) {
+                            self::clear($user_id, $lock);
+                            continue;
+                        }
+
+                        // Submitted attempts may have reached Stripe.
+                        // Preserve these outside the retry window.
+                        if (
+                            $state !== self::STATE_PREPARED
+                            && time() - $saved['created']
+                                >= 23 * HOUR_IN_SECONDS
                         ) {
                             throw new RuntimeException(
                                 'Your earlier checkout needs administrator review. Please contact support before paying again.',

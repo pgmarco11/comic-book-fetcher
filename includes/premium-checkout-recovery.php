@@ -280,6 +280,20 @@ final class TCS_Premium_Checkout_Recovery {
                             </label>
                         </p>
 
+                        <p class="description">
+                            Review the original Checkout Session creation request
+                            in the correct Stripe sandbox.
+
+                            Confirm that all submissions associated with the
+                            displayed idempotency key were definitively rejected.
+
+                            If any submission remains uncertain, contact Stripe
+                            Support before authorizing recovery.
+
+                            Include the relevant Stripe request references and
+                            reconciliation findings below.
+                        </p>
+
                         <textarea
                             id="tcs-recovery-evidence"
                             name="evidence"
@@ -463,6 +477,52 @@ final class TCS_Premium_Checkout_Recovery {
         $lock->assert_owned();
     }
 
+    private static function finalize_retirement(
+        int $user_id,
+        int $audit_id,
+        array $audit,
+        TCS_Collection_Import_Lock $lock
+    ): void {
+        $lock->assert_owned();
+    
+        wp_cache_delete($user_id, 'user_meta');
+    
+        if (
+            metadata_exists(
+                'user',
+                $user_id,
+                self::META
+            )
+        ) {
+            throw new RuntimeException(
+                'Checkout retirement has not been verified.'
+            );
+        }
+    
+        $audit['result'] = 'retired';
+        $audit['retired_at'] = time();
+    
+        if (
+            !update_metadata_by_mid(
+                'user',
+                $audit_id,
+                $audit
+            )
+        ) {
+            throw new RuntimeException(
+                'The retirement audit could not be finalized.'
+            );
+        }
+    
+        error_log(sprintf(
+            'TCS checkout retired. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
+            get_current_user_id(),
+            $user_id,
+            $audit['attempt'],
+            $audit_id
+        ));
+    }
+
     public static function recover(): void {
         self::authorize();
     
@@ -636,6 +696,13 @@ final class TCS_Premium_Checkout_Recovery {
                             'The reconciliation audit could not be updated.'
                         );
                     }
+
+                    self::finalize_retirement(
+                        $user_id,
+                        $audit_id,
+                        $audit,
+                        $lock
+                    );
 
                     error_log(sprintf(
                         'TCS Stripe reconciliation reviewed. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
