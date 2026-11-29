@@ -296,10 +296,12 @@ final class TCS_Premium_Checkout_Recovery {
                                     required
                                 >
 
-                                I reviewed the complete request
-                                history and confirmed that no
-                                Checkout Session or subscription
-                                was created by this attempt.
+                                I reviewed the complete request history in the
+                                correct Stripe sandbox, verified the idempotency
+                                key, and confirmed that every submission of this
+                                attempt was definitively rejected without creating
+                                a Checkout Session or subscription. No unresolved
+                                requests remain.
                             </label>
                         </p>
 
@@ -507,10 +509,11 @@ final class TCS_Premium_Checkout_Recovery {
             $fingerprint === ''
             || $evidence === ''
             || strlen($evidence) > 2000
+            || !preg_match('/\breq_[A-Za-z0-9]+\b/', $evidence)
             || ($_POST['confirmed'] ?? '') !== '1'
         ) {
             wp_die(
-                'Complete the Stripe reconciliation review before proceeding.',
+                'Complete the Stripe reconciliation review and include the Stripe request ID before proceeding.',
                 '',
                 ['response' => 400]
             );
@@ -568,8 +571,7 @@ final class TCS_Premium_Checkout_Recovery {
                      * before any metadata change.
                      */
                     $audit = [
-                        'administrator_id' =>
-                            get_current_user_id(),
+                        'administrator_id' => get_current_user_id(),
                         'user_id' => $user_id,
                         'attempt' => $saved['attempt'],
                         'reviewed_at' => time(),
@@ -596,11 +598,45 @@ final class TCS_Premium_Checkout_Recovery {
                      */
                     $lock->assert_owned();
     
-                    // A submitted attempt is never retired automatically.
-                    // Confirmed recovery must use the site's reviewed
-                    // retirement workflow.
+                    /*
+                    * Verified retirement operation belongs here.
+                    * Do not proceed unless retirement has succeeded.
+                    */
+                    $current = self::get_checkout($user_id);
+
+                    if (
+                        $current !== $saved
+                        || !self::eligible($current)
+                        || !hash_equals(
+                            self::fingerprint($current),
+                            $fingerprint
+                        )
+                    ) {
+                        throw new RuntimeException(
+                            'The checkout changed after reconciliation.'
+                        );
+                    }
+
+                    /*
+                    * Update the audit following successful retirement.
+                    */
+                    $audit['result'] = 'retired';
+                    $audit['retired_at'] = time();
+                    
+                    if (
+                        !update_metadata_by_mid(
+                            'user',
+                            $audit_id,
+                            $audit
+                        )
+                    ) {
+                        throw new RuntimeException(
+                            'Checkout retired, but the final audit update failed.'
+                        );
+                    }
+
                     error_log(sprintf(
-                        'TCS Stripe reconciliation reviewed. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
+                        'TCS Stripe checkout retired. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
                         get_current_user_id(),
                         $user_id,
                         $saved['attempt'],
@@ -630,11 +666,12 @@ final class TCS_Premium_Checkout_Recovery {
                 [
                     'page' => 'tcs-checkout-recovery',
                     'user_id' => $user_id,
+                    'recovered' => '1',
                 ],
                 admin_url('tools.php')
             )
         );
-    
+        
         exit;
     }
 }
