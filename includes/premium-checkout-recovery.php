@@ -523,6 +523,48 @@ final class TCS_Premium_Checkout_Recovery {
         ));
     }
 
+    private static function validate_submission_history(
+        array $saved
+    ): void {
+        $history = $saved['submission_history'] ?? [];
+    
+        if (
+            ($saved['evidence_version'] ?? 0) !== 1
+            || !is_array($history)
+            || empty($history)
+        ) {
+            throw new RuntimeException(
+                'Complete checkout submission evidence is unavailable.'
+            );
+        }
+    
+        foreach ($history as $revision => $submission) {
+            if (
+                !is_array($submission)
+                || ($submission['attempt'] ?? null)
+                    !== $saved['attempt']
+                || ($submission['submission_revision'] ?? null)
+                    !== $revision
+                || ($submission['idempotency_key'] ?? null)
+                    !== 'tcs-checkout-' . $saved['attempt']
+            ) {
+                throw new RuntimeException(
+                    'Checkout submission evidence is inconsistent.'
+                );
+            }
+    
+            if (
+                ($submission['outcome'] ?? '') !==
+                    'invalid_request_response'
+                || empty($submission['request_id'])
+            ) {
+                throw new RuntimeException(
+                    'An earlier Stripe submission requires further reconciliation.'
+                );
+            }
+        }
+    }
+
     public static function recover(): void {
         self::authorize();
     
@@ -619,14 +661,16 @@ final class TCS_Premium_Checkout_Recovery {
                             'The checkout changed after your review. Review it again.'
                         );
                     }
+
+                    self::validate_submission_history($saved);
+
+                    $lock->assert_owned();
     
                     self::reconcile(
                         $user_id,
                         $saved,
                         $lock
                     );
-    
-                    $lock->assert_owned();
     
                     /*
                      * Record the administrator's review
@@ -638,6 +682,10 @@ final class TCS_Premium_Checkout_Recovery {
                         'attempt' => $saved['attempt'],
                         'reviewed_at' => time(),
                         'evidence' => $evidence,
+                        'evidence_version' => $saved['evidence_version'] ?? 0,
+                        'submission_history' => $saved['submission_history'] ?? [],
+                        'idempotency_key' => 'tcs-checkout-' . $saved['attempt'],
+                        'checkout_fingerprint' => self::fingerprint($saved),
                         'result' => 'reconciliation_reviewed',
                     ];
     

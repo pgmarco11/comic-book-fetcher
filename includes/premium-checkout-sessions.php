@@ -47,6 +47,8 @@ final class TCS_Premium_Checkout_Sessions {
                             'attempt' => wp_generate_uuid4(),
                             'created' => time(),
                             'state' => self::STATE_PREPARED,
+                            'evidence_version' => 1,
+                            'submission_history' => [],
                             'interval' => $interval,
                             'price_id' => $price_id,
                             'session_id' => '',
@@ -181,11 +183,23 @@ final class TCS_Premium_Checkout_Sessions {
                             self::save($user_id, $saved, $lock);
                         }
                         
-                        // Record each submission so administrator reviews
-                        // become invalid if checkout is retried.
                         $saved['submission_revision'] = wp_generate_uuid4();
                         $saved['last_submitted_at'] = time();
-
+                        
+                        $revision = $saved['submission_revision'];
+                        
+                        if (!isset($saved['submission_history'])) {
+                            $saved['submission_history'] = [];
+                        }
+                        
+                        $saved['submission_history'][$revision] = [
+                            'attempt' => $saved['attempt'],
+                            'idempotency_key' => 'tcs-checkout-' . $saved['attempt'],
+                            'submission_revision' => $revision,
+                            'submitted_at' => time(),
+                            'outcome' => 'unconfirmed',
+                        ];
+                        
                         self::save($user_id, $saved, $lock);
 
                         $lock->assert_owned();
@@ -199,6 +213,19 @@ final class TCS_Premium_Checkout_Sessions {
                                 ]
                             );
                         } catch (\Stripe\Exception\InvalidRequestException $error) {
+                            $saved['submission_history'][$revision] = array_merge(
+                                $saved['submission_history'][$revision],
+                                [
+                                    'outcome' => 'invalid_request_response',
+                                    'request_id' => $error->getRequestId(),
+                                    'stripe_code' => $error->getStripeCode(),
+                                    'http_status' => $error->getHttpStatus(),
+                                    'recorded_at' => time(),
+                                ]
+                            );
+                            
+                            self::save($user_id, $saved, $lock);
+
                             error_log(sprintf(
                                 'TCS Stripe checkout rejected. User: %d; Attempt: %s; Stripe code: %s',
                                 $user_id,
@@ -211,6 +238,19 @@ final class TCS_Premium_Checkout_Sessions {
                                 503
                             );
                         } catch (\Stripe\Exception\ApiErrorException $error) {
+                            $saved['submission_history'][$revision] = array_merge(
+                                $saved['submission_history'][$revision],
+                                [
+                                    'outcome' => 'uncertain_response',
+                                    'request_id' => $error->getRequestId(),
+                                    'stripe_code' => $error->getStripeCode(),
+                                    'http_status' => $error->getHttpStatus(),
+                                    'recorded_at' => time(),
+                                ]
+                            );
+                            
+                            self::save($user_id, $saved, $lock);
+
                             error_log(
                                 'TCS Stripe checkout API error. '
                                 . 'Attempt: ' . $saved['attempt']
@@ -229,6 +269,22 @@ final class TCS_Premium_Checkout_Sessions {
                     if ($saved['session_id'] === '') {
                         $saved['session_id'] = $session->id;
                         $saved['state'] = self::STATE_CREATED;
+
+                        $revision = $saved['submission_revision'] ?? '';
+
+                        if (
+                            $revision !== ''
+                            && isset($saved['submission_history'][$revision])
+                        ) {
+                            $saved['submission_history'][$revision]['outcome'] =
+                                'session_created';
+
+                            $saved['submission_history'][$revision]['session_id'] =
+                                $session->id;
+
+                            $saved['submission_history'][$revision]['recorded_at'] =
+                                time();
+                        }
                     
                         self::save($user_id, $saved, $lock);
                     }
