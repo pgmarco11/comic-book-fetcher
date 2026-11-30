@@ -9,6 +9,15 @@ final class TCS_Premium_Checkout {
     private const ACTION = 'tcs_start_stripe_checkout';
 
     public static function register(): void {
+
+        foreach ([self::PRICE_OPTION, self::ANNUAL_PRICE_OPTION] as $option) {
+            add_filter(
+                'pre_update_option_' . $option,
+                [self::class, 'remember_previous_price'],
+                10,
+                3
+            );
+        }
         add_action('admin_init', [self::class, 'register_settings']);
         add_action('admin_menu', [self::class, 'register_menu']);
         add_shortcode('tcs_stripe_checkout', [self::class, 'render_shortcode']);
@@ -42,6 +51,43 @@ final class TCS_Premium_Checkout {
         }
     
         return $prices;
+    }
+
+    public static function remember_previous_price($new, $old, string $option) {
+        if ($new === $old || !is_string($old) || !self::valid_price_id($old)) {
+            return $new;
+        }
+    
+        $interval = $option === self::ANNUAL_PRICE_OPTION ? 'annual' : 'monthly';
+        $key = 'tcs_stripe_test_legacy_' . $old;
+    
+        add_option($key, $interval, '', false);
+    
+        if (get_option($key) !== $interval) {
+            throw new RuntimeException(
+                'Could not preserve the previous Premium price. The checkout price was not changed.'
+            );
+        }
+    
+        return $new;
+    }
+    
+    public static function premium_interval(string $price_id): string {
+        if (!self::valid_price_id($price_id)) {
+            return '';
+        }
+    
+        foreach (self::price_ids() as $interval => $current_id) {
+            if ($price_id === $current_id) {
+                return $interval;
+            }
+        }
+    
+        $interval = get_option('tcs_stripe_test_legacy_' . $price_id, '');
+    
+        return in_array($interval, ['monthly', 'annual'], true)
+            ? $interval
+            : '';
     }
     
     private static function price_id(string $interval = 'monthly'): string {

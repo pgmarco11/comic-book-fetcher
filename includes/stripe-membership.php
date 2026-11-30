@@ -46,8 +46,7 @@ final class TCS_Stripe_Membership {
     public static function webhook(WP_REST_Request $request) {
         $secret = getenv('TCS_STRIPE_SECRET_KEY');
         $signing_secret = getenv('TCS_STRIPE_WEBHOOK_SECRET');
-        $prices = array_values(TCS_Premium_Checkout::price_ids());
-
+    
         if (
             wp_get_environment_type() !== 'local'
             || !class_exists(\Stripe\Webhook::class)
@@ -55,7 +54,6 @@ final class TCS_Stripe_Membership {
             || !preg_match('/\A(?:sk|rk)_test_[A-Za-z0-9]+\z/', $secret)
             || !is_string($signing_secret)
             || !str_starts_with($signing_secret, 'whsec_')
-            || !$prices
         ) {
             return new WP_Error(
                 'tcs_stripe_config',
@@ -197,11 +195,6 @@ final class TCS_Stripe_Membership {
             $subscriptions = [];
         }
 
-        $prices = array_values(TCS_Premium_Checkout::price_ids());
-        if (!$prices) {
-            throw new RuntimeException('Premium prices are unavailable.');
-        }
-
         $subscriptions[$subscription_id] = '';
         $premium = false;
 
@@ -230,7 +223,9 @@ final class TCS_Stripe_Membership {
             foreach ($current->items->data as $item) {
                 if (
                     $current->status === 'active'
-                    && in_array($item->price->id, $prices, true)
+                    && TCS_Premium_Checkout::premium_interval(
+                        (string) ($item->price->id ?? '')
+                    ) !== ''
                 ) {
                     $premium = true;
                 }

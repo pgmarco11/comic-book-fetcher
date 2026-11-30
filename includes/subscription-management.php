@@ -149,14 +149,16 @@ final class TCS_Subscription_Management {
     public static function billing_label(
         \Stripe\Subscription $subscription
     ): string {
-        $prices = TCS_Premium_Checkout::price_ids();
-    
         foreach ($subscription->items->data as $item) {
-            if (($prices['annual'] ?? '') === $item->price->id) {
+            $interval = TCS_Premium_Checkout::premium_interval(
+                (string) ($item->price->id ?? '')
+            );
+    
+            if ($interval === 'annual') {
                 return 'Premium — Annually';
             }
     
-            if (($prices['monthly'] ?? '') === $item->price->id) {
+            if ($interval === 'monthly') {
                 return 'Premium — Monthly';
             }
         }
