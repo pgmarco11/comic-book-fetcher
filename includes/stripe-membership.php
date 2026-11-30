@@ -151,89 +151,9 @@ final class TCS_Stripe_Membership {
                 ) use (
                     $stripe,
                     $subscription,
-                    $user_id,
-                    $prices
+                    $user_id
                 ): void {
-                    wp_cache_delete($user_id, 'user_meta');
-
-                    $key = '_tcs_stripe_test_subscriptions';
-                    $subscriptions = get_user_meta(
-                        $user_id,
-                        $key,
-                        true
-                    );
-
-                    if (!is_array($subscriptions)) {
-                        $subscriptions = [];
-                    }
-
-                    $subscriptions[$subscription->id] = '';
-                    $premium = false;
-
-                    foreach (array_keys($subscriptions) as $id) {
-                        $current = $stripe->subscriptions->retrieve(
-                            $id,
-                            []
-                        );
-
-                        if (
-                            $current->livemode !== false
-                            || (string) (
-                                $current->metadata->wp_user_id ?? ''
-                            ) !== (string) $user_id
-                            || (string) (
-                                $current->metadata->tcs_site_id ?? ''
-                            ) !== self::site_id()
-                        ) {
-                            throw new RuntimeException(
-                                'Stripe subscription ownership could not be verified.'
-                            );
-                        }
-
-                        $subscriptions[$id] = $current->status;
-
-                        foreach ($current->items->data as $item) {
-                            if (
-                                $current->status === 'active'
-                                && in_array($item->price->id, $prices, true)
-                            ) {
-                                $premium = true;
-                            }
-                        }
-                    }
-
-                    $lock->assert_owned();
-
-                    self::save_meta(
-                        $user_id,
-                        $key,
-                        $subscriptions
-                    );
-
-                    self::save_meta(
-                        $user_id,
-                        '_tcs_membership_plan',
-                        $premium ? 'premium' : 'free'
-                    );
-
-                    if ($premium) {
-                        delete_user_meta(
-                            $user_id,
-                            '_tcs_needs_plan_choice'
-                        );
-
-                        if (
-                            get_user_meta(
-                                $user_id,
-                                '_tcs_needs_plan_choice',
-                                true
-                            ) !== ''
-                        ) {
-                            throw new RuntimeException(
-                                'The plan-choice flag could not be cleared.'
-                            );
-                        }
-                    }
+                    self::sync_subscription($user_id, $subscription->id, $stripe, $lock);
                 }
             );
         } catch (\Throwable $error) {
@@ -255,6 +175,100 @@ final class TCS_Stripe_Membership {
         ));
 
         return new WP_REST_Response(['received' => true], 200);
+    }
+
+    public static function sync_subscription(
+        int $user_id,
+        string $subscription_id,
+        \Stripe\StripeClient $stripe,
+        TCS_Collection_Import_Lock $lock
+    ): void {
+        $lock->assert_owned();
+        wp_cache_delete($user_id, 'user_meta');
+
+        $key = '_tcs_stripe_test_subscriptions';
+        $subscriptions = get_user_meta(
+            $user_id,
+            $key,
+            true
+        );
+
+        if (!is_array($subscriptions)) {
+            $subscriptions = [];
+        }
+
+        $prices = array_values(TCS_Premium_Checkout::price_ids());
+        if (!$prices) {
+            throw new RuntimeException('Premium prices are unavailable.');
+        }
+
+        $subscriptions[$subscription_id] = '';
+        $premium = false;
+
+        foreach (array_keys($subscriptions) as $id) {
+            $current = $stripe->subscriptions->retrieve(
+                $id,
+                []
+            );
+
+            if (
+                $current->livemode !== false
+                || (string) (
+                    $current->metadata->wp_user_id ?? ''
+                ) !== (string) $user_id
+                || (string) (
+                    $current->metadata->tcs_site_id ?? ''
+                ) !== self::site_id()
+            ) {
+                throw new RuntimeException(
+                    'Stripe subscription ownership could not be verified.'
+                );
+            }
+
+            $subscriptions[$id] = $current->status;
+
+            foreach ($current->items->data as $item) {
+                if (
+                    $current->status === 'active'
+                    && in_array($item->price->id, $prices, true)
+                ) {
+                    $premium = true;
+                }
+            }
+        }
+
+        $lock->assert_owned();
+
+        self::save_meta(
+            $user_id,
+            $key,
+            $subscriptions
+        );
+
+        self::save_meta(
+            $user_id,
+            '_tcs_membership_plan',
+            $premium ? 'premium' : 'free'
+        );
+
+        if ($premium) {
+            delete_user_meta(
+                $user_id,
+                '_tcs_needs_plan_choice'
+            );
+
+            if (
+                get_user_meta(
+                    $user_id,
+                    '_tcs_needs_plan_choice',
+                    true
+                ) !== ''
+            ) {
+                throw new RuntimeException(
+                    'The plan-choice flag could not be cleared.'
+                );
+            }
+        }
     }
 
     private static function save_meta(

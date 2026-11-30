@@ -515,6 +515,56 @@ final class TCS_Premium_Checkout_Recovery {
             );
         }
     
+
+    }
+
+    private static function retire_reviewed_checkout(
+        int $user_id,
+        array $saved,
+        int $audit_id,
+        array $audit,
+        TCS_Collection_Import_Lock $lock
+    ): void {
+        global $wpdb;
+
+        // Both the checkout and the audit are rows in the same usermeta table.
+        $engine = $wpdb->get_var($wpdb->prepare(
+            'SELECT ENGINE FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s',
+            $wpdb->usermeta
+        ));
+        if ($engine !== 'InnoDB') {
+            throw new RuntimeException('Transactional user metadata is required for retirement.');
+        }
+
+        $lock->assert_owned();
+        if ($wpdb->query('START TRANSACTION') === false) {
+            throw new RuntimeException('Could not start checkout retirement.');
+        }
+
+        try {
+            $deleted = $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->usermeta}
+                 WHERE user_id = %d AND meta_key = %s AND BINARY meta_value = BINARY %s",
+                $user_id,
+                self::META,
+                maybe_serialize($saved)
+            ));
+            if ($deleted !== 1) {
+                throw new RuntimeException('The exact reviewed checkout could not be retired.');
+            }
+
+            self::finalize_retirement($user_id, $audit_id, $audit, $lock);
+            if ($wpdb->query('COMMIT') === false) {
+                throw new RuntimeException('Could not commit checkout retirement.');
+            }
+        } catch (\Throwable $error) {
+            $wpdb->query('ROLLBACK');
+            throw $error;
+        } finally {
+            wp_cache_delete($user_id, 'user_meta');
+        }
+
         error_log(sprintf(
             'TCS checkout retired. Administrator: %d; User: %d; Attempt: %s; Audit ID: %d',
             get_current_user_id(),
@@ -740,6 +790,16 @@ final class TCS_Premium_Checkout_Recovery {
                         );
                     }
 
+                    $params = $saved['params'] ?? [];
+                    $owner = $params['metadata'] ?? [];
+                    if (($params['mode'] ?? '') !== 'subscription'
+                        || ($params['client_reference_id'] ?? '') !== (string) $user_id
+                        || ($owner['wp_user_id'] ?? '') !== (string) $user_id
+                        || ($owner['tcs_site_id'] ?? '') !== TCS_Stripe_Membership::site_id()
+                    ) {
+                        throw new RuntimeException('Original checkout ownership could not be verified.');
+                    }
+
                     self::validate_submission_history($saved);
 
                     self::validate_reviewed_requests(
@@ -791,10 +851,6 @@ final class TCS_Premium_Checkout_Recovery {
                      */
                     $lock->assert_owned();
     
-                    /*
-                    * Verified retirement operation belongs here.
-                    * Do not proceed unless retirement has succeeded.
-                    */
                     $current = self::get_checkout($user_id);
 
                     if (
@@ -810,29 +866,10 @@ final class TCS_Premium_Checkout_Recovery {
                         );
                     }
 
-                    /*
-                    * Update the audit following successful retirement.
-                    */
-                    $audit['result'] = 'reconciliation_reviewed';
                     $audit['reconciled_at'] = time();
-                    
-                    if (
-                        !update_metadata_by_mid(
-                            'user',
-                            $audit_id,
-                            $audit
-                        )
-                    ) {
-                        throw new RuntimeException(
-                            'The reconciliation audit could not be updated.'
-                        );
-                    }
-
-                    self::finalize_retirement(
-                        $user_id,
-                        $audit_id,
-                        $audit,
-                        $lock
+                    $audit['determination'] = 'all_original_submissions_confirmed_rejected';
+                    self::retire_reviewed_checkout(
+                        $user_id, $saved, $audit_id, $audit, $lock
                     );
                 }
             );

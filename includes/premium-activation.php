@@ -34,20 +34,14 @@ final class TCS_Premium_Activation {
 
         wp_cache_delete($user_id, 'user_meta');
 
-        $saved = get_user_meta(
-            $user_id,
-            '_tcs_stripe_test_checkout',
-            true
-        );
-        
-        $session_id = '';
-        
-        if (
-            is_array($saved)
-            && ($saved['state'] ?? '') === 'created'
-            && is_string($saved['session_id'] ?? null)
-        ) {
-            $session_id = $saved['session_id'];
+        if (!tcs_user_has_premium($user_id)) {
+            try {
+                TCS_Premium_Checkout_Sessions::reconcile_activation($user_id);
+            } catch (\Throwable $error) {
+                error_log('TCS checkout activation check failed: ' . get_class($error));
+                wp_send_json_error(['message' => 'Membership status is temporarily unavailable.'], 503);
+                return;
+            }
         }
 
         wp_send_json_success([

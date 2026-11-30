@@ -391,6 +391,45 @@ final class TCS_Premium_Checkout_Sessions {
         );
     }
 
+    public static function reconcile_activation(int $user_id): void {
+        $lock = new TCS_Collection_Import_Lock('stripe-membership:' . $user_id);
+        $lock->run(static function (TCS_Collection_Import_Lock $lock) use ($user_id): void {
+            wp_cache_delete($user_id, 'user_meta');
+            $saved = get_user_meta($user_id, self::META, true);
+
+            if (tcs_user_has_premium($user_id)
+                || !is_array($saved)
+                || !is_string($saved['session_id'] ?? null)
+                || $saved['session_id'] === ''
+            ) {
+                return;
+            }
+
+            // The return page polls frequently. Bound remote reads per session.
+            $key = 'tcs_activation_' . md5($user_id . ':' . $saved['session_id']);
+            if (get_transient($key)) {
+                return;
+            }
+            set_transient($key, 1, 10);
+
+            $stripe = TCS_Subscription_Management::client();
+            $session = $stripe->checkout->sessions->retrieve($saved['session_id'], []);
+            self::validate($session, $user_id);
+
+            if ($session->status !== 'complete'
+                || $session->payment_status !== 'paid'
+                || !is_string($session->subscription)
+                || $session->subscription === ''
+            ) {
+                return;
+            }
+
+            TCS_Stripe_Membership::sync_subscription(
+                $user_id, $session->subscription, $stripe, $lock
+            );
+        });
+    }
+
     private static function validate_price(
         \Stripe\StripeClient $stripe,
         string $price_id,
