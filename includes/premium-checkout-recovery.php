@@ -346,6 +346,20 @@ final class TCS_Premium_Checkout_Recovery {
         <?php
     }
 
+    private static function is_other_expired_session(array $saved, $session): bool {
+        $attempt = $saved['attempt'];
+        $sent = $saved['params']['metadata']['tcs_checkout_attempt'] ?? '';
+        $found = $session->metadata->tcs_checkout_attempt ?? '';
+    
+        return $sent === $attempt
+            && is_string($found)
+            && wp_is_uuid($found, 4)
+            && strcasecmp($found, $attempt) !== 0
+            && $session->status === 'expired'
+            && $session->payment_status === 'unpaid'
+            && $session->subscription === null;
+    }
+
     private static function reconcile(
         int $user_id,
         array $saved,
@@ -414,10 +428,15 @@ final class TCS_Premium_Checkout_Recovery {
                 ) === $site_id
             );
     
-            if (
-                $site_matches
-                && ($owner_matches || $reference_matches)
-            ) {
+            if ($site_matches && ($owner_matches || $reference_matches)) {
+                if (
+                    $owner_matches
+                    && $reference_matches
+                    && self::is_other_expired_session($saved, $session)
+                ) {
+                    continue;
+                }
+            
                 throw new RuntimeException(
                     'A corresponding Stripe Checkout Session was found. Recovery requires further review.'
                 );

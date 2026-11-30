@@ -37,14 +37,16 @@ final class TCS_Premium_Checkout_Sessions {
 
                         self::validate_price($stripe, $price_id, $interval);
 
+                        $attempt = wp_generate_uuid4();
+
                         $owner = [
-                            'wp_user_id' => (string) $user_id,
-                            'tcs_site_id' =>
-                                TCS_Stripe_Membership::site_id(),
+                            'wp_user_id'           => (string) $user_id,
+                            'tcs_site_id'          => TCS_Stripe_Membership::site_id(),
+                            'tcs_checkout_attempt' => $attempt,
                         ];
 
                         $saved = [
-                            'attempt' => wp_generate_uuid4(),
+                            'attempt' => $attempt,
                             'created' => time(),
                             'state' => self::STATE_PREPARED,
                             'evidence_version' => 1,
