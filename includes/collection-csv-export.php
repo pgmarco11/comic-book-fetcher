@@ -10,18 +10,18 @@ final class TCS_Collection_CSV_Export {
         }
         $class = $admin ? 'button button-secondary' : 'tci-button';
         if (!tcs_user_has_premium($user_id)) {
-            return '<p>CSV export is included with Premium. <a href="'
-                . esc_url(home_url('/membership/')) . '">View Premium plans</a></p>';
+            return '<p>CSV export is included with Premium.</p>';
+        } else {
+            ob_start();
+            ?>
+            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                <input type="hidden" name="action" value="tcs_collection_csv_export">
+                <?php wp_nonce_field('tcs_collection_csv_export'); ?>
+                <button type="submit" class="<?php echo esc_attr($class); ?>">Download my collection (.csv)</button>         
+            </form>
+            <?php
+            return (string) ob_get_clean();
         }
-        ob_start();
-        ?>
-        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
-            <input type="hidden" name="action" value="tcs_collection_csv_export">
-            <?php wp_nonce_field('tcs_collection_csv_export'); ?>
-            <button type="submit" class="<?php echo esc_attr($class); ?>">Download my collection (.csv)</button>         
-        </form>
-        <?php
-        return (string) ob_get_clean();
     }
 
     private static function cell($value): string {

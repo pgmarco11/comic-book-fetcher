@@ -514,6 +514,10 @@ class TCS_Collection_Inventory_View {
                     ));
                     ?>
                 </p>
+
+                <div class="tci-export-tools">
+                    <?php echo TCS_Collection_CSV_Export::render_action(); ?>
+                </div>
     
                 <?php if ($at_limit) : ?>
                     <p><?php esc_html_e('Your Free collection is full. You can still edit or remove saved issues. To add more, make room or upgrade to Premium.', 'comic-books-fetcher'); ?></p>
