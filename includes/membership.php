@@ -19,7 +19,14 @@ function tcs_get_membership_plan(int $user_id): string {
 
     $saved_plan = get_user_meta($user_id, '_tcs_membership_plan', true);
 
-    return $saved_plan === 'premium' ? 'premium' : 'free';
+    if ($saved_plan === 'premium') {
+        return 'premium';
+    }
+
+    $paid_until = (int) get_user_meta($user_id, '_tcs_paypal_sandbox_until', true);
+    return wp_get_environment_type() !== 'production' && $paid_until > time()
+        ? 'premium'
+        : 'free';
 }
 
 function tcs_user_has_premium(int $user_id): bool {

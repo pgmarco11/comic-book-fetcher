@@ -17,6 +17,7 @@ if (!defined('ABSPATH')) {
 require_once __DIR__ . '/includes/classes/class-tcs-cv-issue-worker.php';
 require_once __DIR__ . '/includes/classes/class-tcs-catalog-background-worker.php';
 require_once __DIR__ . '/includes/membership.php';
+require_once __DIR__ . '/includes/paypal-checkout.php';
 require_once __DIR__ . '/includes/premium-checkout.php';
 require_once __DIR__ . '/includes/premium-checkout-sessions.php';
 require_once __DIR__ . '/includes/premium-checkout-recovery.php';
