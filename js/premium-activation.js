@@ -27,7 +27,13 @@
             try {
                 const body = new FormData();
 
-                body.set('action', 'tcs_premium_activation_status');
+                if (panel.dataset.paypalInterval) {
+                    body.set('action', 'tcs_paypal_activation_status');
+                    body.set('interval', panel.dataset.paypalInterval);
+                    body.set('subscription', panel.dataset.paypalId);
+                } else {
+                    body.set('action', 'tcs_premium_activation_status');
+                }
                 body.set('security', panel.dataset.nonce);
 
                 const response = await fetch(panel.dataset.ajaxUrl, {
@@ -76,7 +82,8 @@
             error.textContent = '';
             status.textContent = 'Activating your membership…';
 
-            const deadline = Date.now() + 45000;
+            const startedAt = Date.now();
+            const deadline = startedAt + 45000;
             let checked = false;
 
             try {
@@ -88,11 +95,24 @@
 
                         if (premium) {
                             finished = true;
-
-                            status.textContent =
-                                'Premium is active. Opening My Collection…';
-
-                            window.location.assign(panel.dataset.returnUrl);
+                        
+                            if (panel.dataset.paypalInterval) {
+                                // Keep the activating message visible when PayPal confirms quickly.
+                                const remaining = 1200 - (Date.now() - startedAt);
+                                if (remaining > 0) {
+                                    await delay(remaining);
+                                }
+                            }
+                        
+                            status.textContent = 'Premium is active. Opening My Collection…';
+                        
+                            if (panel.dataset.paypalInterval) {
+                                await delay(900);
+                                window.location.replace(panel.dataset.returnUrl);
+                            } else {
+                                window.location.assign(panel.dataset.returnUrl);
+                            }
+                        
                             return;
                         }
                     } catch (failure) {

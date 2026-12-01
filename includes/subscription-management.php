@@ -180,7 +180,8 @@ final class TCS_Subscription_Management {
             return '<p role="alert">Billing details could not be loaded. Please refresh to try again.</p>';
         }
     
-        $can_upgrade = !$premium;
+        $paypal_record = TCS_PayPal_Sandbox_Checkout::management($user_id);
+        $can_upgrade = !$premium && !$paypal_record['blocks_upgrade'];
     
         foreach ($subscriptions as $subscription) {
             if (
@@ -222,7 +223,8 @@ final class TCS_Subscription_Management {
                 </strong>
             </p>
     
-            <?php if (!$subscriptions) : ?>
+            <?php echo $paypal_record['html']; ?>
+            <?php if (!$subscriptions && $paypal_record['html'] === '') : ?>
                 <p>
                     <?php
                     echo esc_html(

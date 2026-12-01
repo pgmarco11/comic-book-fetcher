@@ -7,6 +7,9 @@ final class TCS_PayPal_Sandbox_Checkout {
     private const UNTIL = '_tcs_paypal_sandbox_until';
 
     public static function register(): void {
+        add_filter('the_content', [self::class, 'return_content'], 8);
+        add_action('wp_ajax_tcs_paypal_activation_status', [self::class, 'activation_status']);
+        add_action('admin_post_tcs_cancel_paypal', [self::class, 'cancel']);
         add_shortcode('tcs_paypal_checkout', [self::class, 'render']);
         add_action('admin_post_' . self::ACTION, [self::class, 'start']);
         add_action('rest_api_init', static function () {
@@ -40,6 +43,9 @@ final class TCS_PayPal_Sandbox_Checkout {
         $code = wp_remote_retrieve_response_code($res);
         if (is_wp_error($res) || $code < 200 || $code >= 300) {
             throw new RuntimeException('PayPal request failed.');
+        }
+        if ((int) $code === 204) {
+            return [];
         }
         $json = json_decode(wp_remote_retrieve_body($res), true);
         if (!is_array($json)) {
@@ -91,17 +97,13 @@ final class TCS_PayPal_Sandbox_Checkout {
         }
 
         if (isset($_GET['tcs_paypal_return'])) {
-            $id = get_user_meta($uid, '_tcs_paypal_sandbox_' . $interval, true)['id'] ?? '';
-            try {
-                if ($id) {
-                    self::sync($id, $uid);
-                }
-            } catch (Throwable $error) {
-                return '<p>PayPal confirmation is pending. Refresh this page to check again.</p>';
+            $attempt = self::attempt($uid, $interval);
+            $id = $attempt['id'] ?? '';
+            $returned = $_GET['subscription_id'] ?? $id;
+            if (!$id || $returned !== $id) {
+                return '<p>We could not match this checkout to your account.</p>';
             }
-            return (int) get_user_meta($uid, self::UNTIL, true) > time()
-                ? '<p>Your PayPal payment is confirmed. <a href="' . esc_url(home_url('/my-collection/')) . '">Open My Collection</a></p>'
-                : '<p>Waiting for your first PayPal payment. Refresh this page to check again.</p>';
+            return TCS_Premium_Activation::render(false, $interval, $id);
         }
         if (tcs_user_has_premium($uid)) {
             return '';
@@ -111,6 +113,146 @@ final class TCS_PayPal_Sandbox_Checkout {
             . '<input type="hidden" name="billing_interval" value="' . esc_attr($interval) . '">'
             . wp_nonce_field(self::ACTION, '_wpnonce', false, false)
             . '<button class="btn btn-outline-primary w-100" type="submit">Subscribe with PayPal</button></form>';
+    }
+
+    public static function return_content(string $content): string {
+        if (is_page('premium-checkout') && in_the_loop() && is_main_query()
+            && ($_GET['tcs_paypal_return'] ?? '') === '1') {
+            if (!self::eligible(get_current_user_id())) {
+                return '<p>Please sign in with the account used for checkout.</p>';
+            }
+            return self::render();
+        }
+        return $content;
+    }
+
+    private static function attempt(int $uid, string $interval): array {
+        if (!in_array($interval, ['monthly', 'annual'], true)) {
+            return [];
+        }
+        $record = get_user_meta($uid, '_tcs_paypal_sandbox_' . $interval, true);
+        return is_array($record) ? $record : [];
+    }
+
+    public static function activation_status(): void {
+        $uid = get_current_user_id();
+        if (!self::eligible($uid) || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'
+            || !check_ajax_referer('tcs_premium_activation', 'security', false)) {
+            wp_send_json_error(['message' => 'Sign in and refresh checkout.'], 403);
+        }
+        $interval = $_POST['interval'] ?? '';
+        $id = $_POST['subscription'] ?? '';
+        $record = is_string($interval) ? self::attempt($uid, $interval) : [];
+        if (!$id || $id !== ($record['id'] ?? '')) {
+            wp_send_json_error(['message' => 'This checkout could not be matched to your account.'], 403);
+        }
+        try {
+            $confirmed = self::sync($id, $uid);
+            wp_send_json_success(['premium' => $confirmed && tcs_user_has_premium($uid)]);
+        } catch (Throwable $error) {
+            wp_send_json_error(['message' => 'PayPal confirmation is temporarily unavailable.'], 503);
+        }
+    }
+
+    private static function owned_subscription(int $uid, array $record): array {
+        $sub = self::api('/v1/billing/subscriptions/' . rawurlencode($record['id']));
+        if (($sub['id'] ?? '') !== $record['id'] || empty($record['ref']) || empty($record['plan'])
+            || ($sub['custom_id'] ?? '') !== $uid . ':' . $record['ref']
+            || ($sub['plan_id'] ?? '') !== $record['plan']) {
+            throw new RuntimeException('PayPal subscription ownership could not be confirmed.');
+        }
+        return $sub;
+    }
+
+    public static function management(int $uid): array {
+        $result = ['html' => '', 'blocks_upgrade' => false];
+        if (!self::eligible($uid)) {
+            return $result;
+        }
+        foreach (['monthly', 'annual'] as $interval) {
+            $record = self::attempt($uid, $interval);
+            if (empty($record['id'])) {
+                continue;
+            }
+            try {
+                $sub = self::owned_subscription($uid, $record);
+            } catch (Throwable $error) {
+                $result['html'] .= '<p role="alert">PayPal billing details are temporarily unavailable. Refresh to try again.</p>';
+                $result['blocks_upgrade'] = true;
+                continue;
+            }
+            $status = $sub['status'] ?? '';
+            if ($status === 'APPROVAL_PENDING') {
+                continue;
+            }
+            $recurring = in_array($status, ['ACTIVE', 'SUSPENDED'], true);
+            $result['blocks_upgrade'] = $result['blocks_upgrade'] || $recurring;
+            $renewal = $status === 'ACTIVE' ? strtotime($sub['billing_info']['next_billing_time'] ?? '') : false;
+            $until = (int) get_user_meta($uid, self::UNTIL, true);
+            ob_start();
+            ?>
+            <section class="tcs-membership-record">
+                <div class="tcs-membership-summary">
+                    <h2>Premium — <?php echo $interval === 'annual' ? 'Annual' : 'Monthly'; ?></h2>
+                    <p class="tcs-membership-status"><?php echo esc_html(ucfirst(strtolower($status))); ?> · PayPal</p>
+                    <?php if ($renewal || $until > time()) : ?>
+                        <dl class="tcs-membership-date">
+                            <dt><?php echo $renewal ? 'Next renewal' : 'PayPal Premium access through'; ?></dt>
+                            <dd><?php echo esc_html(wp_date(get_option('date_format'), $renewal ?: $until)); ?></dd>
+                        </dl>
+                    <?php endif; ?>
+                </div>
+                <section class="tcs-membership-section">
+                    <h3>Billing</h3>
+                    <p>Manage your automatic payment in your PayPal sandbox buyer account.</p>
+                    <a class="btn tcs-membership-billing" href="https://www.sandbox.paypal.com/myaccount/autopay/">Manage PayPal billing</a>
+                </section>
+                <?php if ($recurring) : ?>
+                    <section class="tcs-membership-section">
+                        <h3>Cancellation</h3>
+                        <p>Cancel future PayPal payments. Your paid access continues through the current billing period.</p>
+                        <details>
+                            <summary class="btn tcs-membership-cancel">Cancel Premium</summary>
+                            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                                <input type="hidden" name="action" value="tcs_cancel_paypal">
+                                <input type="hidden" name="interval" value="<?php echo esc_attr($interval); ?>">
+                                <input type="hidden" name="subscription" value="<?php echo esc_attr($record['id']); ?>">
+                                <?php wp_nonce_field('tcs_cancel_paypal:' . $record['id']); ?>
+                                <button type="submit" class="btn tcs-membership-cancel">Confirm PayPal cancellation</button>
+                            </form>
+                        </details>
+                    </section>
+                <?php endif; ?>
+            </section>
+            <?php
+            $result['html'] .= ob_get_clean();
+        }
+        return $result;
+    }
+
+    public static function cancel(): void {
+        $uid = get_current_user_id();
+        $interval = $_POST['interval'] ?? '';
+        $record = is_string($interval) ? self::attempt($uid, $interval) : [];
+        $id = $record['id'] ?? '';
+        if (!self::eligible($uid) || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'
+            || !$id || $id !== ($_POST['subscription'] ?? '')) {
+            wp_die('This subscription could not be matched to your account.', '', ['response' => 403]);
+        }
+        check_admin_referer('tcs_cancel_paypal:' . $id);
+        try {
+            $sub = self::owned_subscription($uid, $record);
+            if (in_array($sub['status'], ['ACTIVE', 'SUSPENDED'], true)) {
+                // Preserve the latest paid period before PayPal removes the next billing date.
+                self::sync($id, $uid);
+                self::api('/v1/billing/subscriptions/' . rawurlencode($id) . '/cancel',
+                    ['reason' => 'Member requested cancellation on The Collectible Spot.']);
+            }
+        } catch (Throwable $error) {
+            wp_die('Could not confirm cancellation. Return to Manage Membership and check the PayPal status.', '', ['response' => 503]);
+        }
+        wp_safe_redirect(home_url('/manage-membership/'), 303);
+        exit;
     }
 
     public static function start(): void {

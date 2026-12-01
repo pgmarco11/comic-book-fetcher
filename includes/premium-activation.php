@@ -49,7 +49,7 @@ final class TCS_Premium_Activation {
         ]);
     }
 
-    public static function render(bool $hidden = false): string {
+    public static function render(bool $hidden = false, string $paypal_interval = '', string $paypal_id = ''): string {
         $path = 'js/premium-activation.js';
 
         wp_enqueue_script(
@@ -64,6 +64,10 @@ final class TCS_Premium_Activation {
         ?>
         <section
             class="tcs-premium-activation"
+            <?php if ($paypal_interval !== '') : ?>
+                data-paypal-interval="<?php echo esc_attr($paypal_interval); ?>"
+                data-paypal-id="<?php echo esc_attr($paypal_id); ?>"
+            <?php endif; ?>
             data-ajax-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
             data-nonce="<?php echo esc_attr(wp_create_nonce('tcs_premium_activation')); ?>"
             data-return-url="<?php echo esc_url(home_url('/my-collection/')); ?>"
