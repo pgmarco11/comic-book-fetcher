@@ -557,6 +557,15 @@ class TCS_Collection_Inventory_View {
             </a>
         </nav>  
 
+        <?php $locked = TCS_Collection_Access::locked($user_id); ?>
+        <?php if (is_wp_error($locked)) : ?>
+            <p role="alert">Your collection could not be loaded. Please refresh and try again.</p>
+            <?php return; ?>
+        <?php elseif ($locked) : ?>
+            <p>Your Free plan shows the first <?php echo (int) TCS_FREE_COLLECTION_LIMIT; ?> distinct issues you added.
+                Your remaining issues are saved and will be available again with Premium.</p>
+        <?php endif; ?>
+
         <?php if ($show_charts) : ?>
             <div class="tci-charts">
                 <?php if ($has_premium) : ?>
@@ -571,7 +580,7 @@ class TCS_Collection_Inventory_View {
 
                 <section class="tci-era-breakdown" aria-labelledby="tci-era-heading">
                     <h2 id="tci-era-heading">Collection by era</h2>
-                    <p>Based on publication years across your entire collection. Each entry counts once.</p>
+                    <p>Based on publication years in your accessible collection. Each entry counts once.</p>
                     <?php echo $this->era_breakdown_html($user_id); ?>
                 </section>
 

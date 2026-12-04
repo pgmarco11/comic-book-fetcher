@@ -92,7 +92,7 @@ class TCS_Collection_Inventory_Controller {
 
     public function owned_post(int $id, array $statuses = ['publish']): WP_Post {
         $post = get_post($id);
-        if (!$post || $post->post_type !== 'collection' || (int) $post->post_author !== get_current_user_id() || !in_array($post->post_status, $statuses, true)) {
+        if (!$post || $post->post_type !== 'collection' || (int) $post->post_author !== get_current_user_id() || !TCS_Collection_Access::permits(get_current_user_id(), $id) || !in_array($post->post_status, $statuses, true)) {
             wp_send_json_error('This collection entry is unavailable.', 403);
         }
         return $post;

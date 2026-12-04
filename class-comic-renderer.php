@@ -185,12 +185,8 @@ class ComicRenderer {
     
         $user_id = get_current_user_id();
     
-        $cache_key = 'user_collection:' . $user_id . ':' . md5( implode( ',', $metron_ids ) );
-        $cached = wp_cache_get( $cache_key );
-        if ( $cached !== false ) {
-            return $cached;
-        }
-    
+        $scope = TCS_Collection_Access::sql($user_id, 'p.ID');
+
         $placeholders = implode( ',', array_fill( 0, count( $metron_ids ), '%d' ) );
     
         global $wpdb;
@@ -204,6 +200,7 @@ class ComicRenderer {
              WHERE p.post_type   = 'collection'
                AND p.post_author = %d
                AND p.post_status = 'publish'
+               {$scope}
                AND pm.meta_value IN ($placeholders)",
             array_merge( [ $user_id ], $metron_ids )
         );

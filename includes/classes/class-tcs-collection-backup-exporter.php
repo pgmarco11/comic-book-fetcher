@@ -200,6 +200,16 @@ class TCS_Collection_Backup_Exporter {
         $records = [];
         $term_definitions = [];
         $owners = [];
+        // Administrative backups retain their full scope. Member exports contain
+        // only entries the member can access, including when pagination is used.
+        $exclude = [];
+        if ($owner_id > 0 && !current_user_can('manage_options')) {
+            $locked = TCS_Collection_Access::locked($owner_id);
+            if (is_wp_error($locked)) {
+                throw new RuntimeException($locked->get_error_message());
+            }
+            $exclude = array_keys($locked);
+        }
         $page = 1;
 
         do {
@@ -209,6 +219,7 @@ class TCS_Collection_Backup_Exporter {
                 'posts_per_page' => 100,
                 'paged' => $page,
                 'fields' => 'ids',
+                'post__not_in' => $exclude,
                 'orderby' => 'ID',
                 'order' => 'ASC',
                 'ignore_sticky_posts' => true,

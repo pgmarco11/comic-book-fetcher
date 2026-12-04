@@ -348,6 +348,7 @@ class TCS_Collection_Inventory_Repository {
         int $publisher_id = 0
     ): array {
         global $wpdb;
+        $posts_scope = TCS_Collection_Access::sql($user_id, 'posts.ID');
 
         $sql = "
         SELECT DISTINCT
@@ -368,7 +369,7 @@ class TCS_Collection_Inventory_Repository {
 
         WHERE posts.post_type = 'collection'
             AND posts.post_status = 'publish'
-            AND posts.post_author = %d
+            AND posts.post_author = %d {$posts_scope}
             AND series_tax.taxonomy = 'comic_series'
     ";
 
@@ -601,6 +602,7 @@ class TCS_Collection_Inventory_Repository {
 
     public function genre_assignment_counts(int $user_id): array {
         global $wpdb;
+        $p_scope = TCS_Collection_Access::sql($user_id, 'p.ID');
     
         $rows = $wpdb->get_results($wpdb->prepare(
             "SELECT t.name, COUNT(DISTINCT p.ID) AS entry_count
@@ -613,7 +615,7 @@ class TCS_Collection_Inventory_Repository {
                  ON t.term_id = tt.term_id
              WHERE p.post_type = 'collection'
                AND p.post_status = 'publish'
-               AND p.post_author = %d
+               AND p.post_author = %d {$p_scope}
                AND tt.taxonomy = 'comic_genre'
              GROUP BY t.name
              ORDER BY entry_count DESC, t.name ASC",
@@ -631,6 +633,7 @@ class TCS_Collection_Inventory_Repository {
 
     public function taxonomy_entry_counts(int $user_id, string $taxonomy): array {
         global $wpdb;
+        $p_scope = TCS_Collection_Access::sql($user_id, 'p.ID');
     
         $rows = $wpdb->get_results($wpdb->prepare(
             "SELECT t.name, COUNT(*) AS entry_count
@@ -645,7 +648,7 @@ class TCS_Collection_Inventory_Repository {
                  FROM {$wpdb->posts} p
                  WHERE p.post_type = 'collection'
                    AND p.post_status = 'publish'
-                   AND p.post_author = %d
+                   AND p.post_author = %d {$p_scope}
              ) assigned
              LEFT JOIN {$wpdb->terms} t ON t.term_id = assigned.term_id
              GROUP BY assigned.term_id, t.name
@@ -668,6 +671,7 @@ class TCS_Collection_Inventory_Repository {
 
     public function era_counts(int $user_id): array {
         global $wpdb;
+        $p_scope = TCS_Collection_Access::sql($user_id, 'p.ID');
     
         $rows = $wpdb->get_results($wpdb->prepare(
             "SELECT
@@ -680,7 +684,7 @@ class TCS_Collection_Inventory_Repository {
              FROM {$wpdb->posts} p
              WHERE p.post_type = 'collection'
                AND p.post_status = 'publish'
-               AND p.post_author = %d",
+               AND p.post_author = %d {$p_scope}",
             $user_id
         ), ARRAY_A);
     
@@ -710,6 +714,7 @@ class TCS_Collection_Inventory_Repository {
         int $publisher_id = 0
     ): array {
         global $wpdb;
+        $posts_scope = TCS_Collection_Access::sql($user_id, 'posts.ID');
         /*
          * Publisher dropdown always contains every publisher
          * represented in the user's collection.
@@ -733,7 +738,7 @@ class TCS_Collection_Inventory_Repository {
 
         WHERE posts.post_type = 'collection'
             AND posts.post_status = 'publish'
-            AND posts.post_author = %d
+            AND posts.post_author = %d {$posts_scope}
             AND taxonomy.taxonomy = 'publisher'
 
         ORDER BY terms.name ASC",
@@ -775,7 +780,7 @@ class TCS_Collection_Inventory_Repository {
 
         WHERE posts.post_type = 'collection'
             AND posts.post_status = 'publish'
-            AND posts.post_author = %d",
+            AND posts.post_author = %d {$posts_scope}",
             $user_id
         );
 
@@ -1366,6 +1371,9 @@ class TCS_Collection_Inventory_Repository {
         ?array $entry_ids = null
     ): array {
         global $wpdb;
+        $quantity_posts_scope = TCS_Collection_Access::sql($user_id, 'quantity_posts.ID');
+        $volume_posts_scope = TCS_Collection_Access::sql($user_id, 'volume_posts.ID');
+        $posts_scope = TCS_Collection_Access::sql($user_id, 'posts.ID');
     
         if ($entry_ids === []) {
             return [];
@@ -1428,7 +1436,7 @@ class TCS_Collection_Inventory_Repository {
 
             WHERE quantity_posts.post_type = 'collection'
                 AND quantity_posts.post_status = 'publish'
-                AND quantity_posts.post_author = %d
+                AND quantity_posts.post_author = %d {$quantity_posts_scope}
 
             GROUP BY qty_meta.post_id
         ) quantity
@@ -1447,7 +1455,7 @@ class TCS_Collection_Inventory_Repository {
 
             WHERE volume_posts.post_type = 'collection'
                 AND volume_posts.post_status = 'publish'
-                AND volume_posts.post_author = %d
+                AND volume_posts.post_author = %d {$volume_posts_scope}
 
             GROUP BY vol_meta.post_id
         ) volume_meta
@@ -1455,7 +1463,7 @@ class TCS_Collection_Inventory_Repository {
 
         WHERE posts.post_type = 'collection'
             AND posts.post_status = 'publish'
-            AND posts.post_author = %d
+            AND posts.post_author = %d {$posts_scope}
     ";
 
         $parameters = [

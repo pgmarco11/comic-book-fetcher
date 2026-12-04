@@ -33,16 +33,16 @@ function tcs_user_has_premium(int $user_id): bool {
     return tcs_get_membership_plan($user_id) === 'premium';
 }
 
-function tcs_count_collection_issues(int $user_id): int|WP_Error {
+/** Shared definition for the plan limit and downgrade access checks. */
+function tcs_collection_issue_source_sql(): array {
     global $wpdb;
-
-    $count = $wpdb->get_var($wpdb->prepare(
-        "SELECT COUNT(DISTINCT CASE
+    return [
+        'identity' => "CASE
             WHEN issue.meta_id IS NOT NULL
                 THEN CONCAT('issue:', CAST(issue.meta_value AS UNSIGNED))
             ELSE CONCAT('post:', p.ID)
-        END)
-        FROM {$wpdb->posts} p
+        END",
+        'from' => "FROM {$wpdb->posts} p
         LEFT JOIN {$wpdb->postmeta} issue
             ON issue.meta_id = (
                 SELECT MIN(pm.meta_id)
@@ -55,6 +55,14 @@ function tcs_count_collection_issues(int $user_id): int|WP_Error {
         WHERE p.post_type = 'collection'
           AND p.post_status = 'publish'
           AND p.post_author = %d",
+    ];
+}
+
+function tcs_count_collection_issues(int $user_id): int|WP_Error {
+    global $wpdb;
+    $source = tcs_collection_issue_source_sql();
+    $count = $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(DISTINCT {$source['identity']}) {$source['from']}",
         $user_id
     ));
 

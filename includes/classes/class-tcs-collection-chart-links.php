@@ -57,6 +57,7 @@ class TCS_Collection_Chart_Links {
         }
 
         $user_id = get_current_user_id();
+        $p_scope = TCS_Collection_Access::sql($user_id, 'p.ID');
 
         if (
             $user_id <= 0
@@ -87,7 +88,7 @@ class TCS_Collection_Chart_Links {
                     ON t.term_id = tt.term_id
                 WHERE p.post_type = 'collection'
                     AND p.post_status = 'publish'
-                    AND p.post_author = %d
+                    AND p.post_author = %d {$p_scope}
                     AND tt.taxonomy = %s
                     AND t.name = %s";
 
@@ -154,7 +155,7 @@ class TCS_Collection_Chart_Links {
                     AND pm.meta_key IN ({$slots})
                  WHERE p.post_type = 'collection'
                     AND p.post_status = 'publish'
-                    AND p.post_author = %d
+                    AND p.post_author = %d {$p_scope}
                  ORDER BY p.ID, pm.meta_id",
                 ...array_merge($keys, [$user_id])
             ),

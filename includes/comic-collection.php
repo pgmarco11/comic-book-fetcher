@@ -801,6 +801,10 @@ function handle_add_comic_to_collection() {
                 $created = empty($existing_id);
                 $post_id = (int) $existing_id;
 
+                TCS_Collection_Access::reset();
+                if (!$created && !TCS_Collection_Access::permits($user_id, $post_id)) {
+                    return new WP_Error('tcs_issue_locked', 'Upgrade to Premium to change this saved issue.');
+                }
                 $needs_publish = $created;
 
                 if (!$created) {
@@ -1104,7 +1108,8 @@ add_action(
         if (
             !$post ||
             $post->post_type !== 'collection' ||
-            (int) $post->post_author !== $user_id
+            (int) $post->post_author !== $user_id ||
+            !TCS_Collection_Access::permits($user_id, $post_id)
         ) {
             wp_send_json_error(
                 'Unauthorized.',
@@ -1257,12 +1262,14 @@ function tcs_collection_admin_owner_counts(
 
     global $wpdb;
 
+    $scope = TCS_Collection_Access::sql(get_current_user_id(), 'ID');
     $rows = $wpdb->get_results(
         $wpdb->prepare(
             "SELECT post_status, COUNT(*) AS total
              FROM {$wpdb->posts}
              WHERE post_type = %s
                AND post_author = %d
+               {$scope}
              GROUP BY post_status",
             'collection',
             get_current_user_id()
