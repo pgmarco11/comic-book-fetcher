@@ -490,47 +490,48 @@ class TCS_Collection_Inventory_View {
         $issue_count = tcs_count_collection_issues($user_id);
     
         if (is_wp_error($issue_count)) {
-            return '<p class="tci-usage-panel">'
+            return '<p class="tci-usage-panel" role="status">'
                 . esc_html__('Collection usage is temporarily unavailable.', 'comic-books-fetcher')
                 . '</p>';
         }
     
         $limit = TCS_FREE_COLLECTION_LIMIT;
         $at_limit = $issue_count >= $limit;
-    
+        $count_label = sprintf(
+            _n('%s issue saved', '%s issues saved', $issue_count, 'comic-books-fetcher'),
+            number_format_i18n($issue_count)
+        );
+        if ($issue_count > $limit) {
+            $detail = sprintf(
+                __('Your first %1$s issues are accessible. The other %2$s are saved and unlock with Premium.', 'comic-books-fetcher'),
+                number_format_i18n($limit),
+                number_format_i18n($issue_count - $limit)
+            );
+        } elseif ($at_limit) {
+            $detail = __('Your collection is full. Remove an issue or upgrade to add more.', 'comic-books-fetcher');
+        } else {
+            $detail = sprintf(__('Your Free plan includes up to %s distinct issues.', 'comic-books-fetcher'), number_format_i18n($limit));
+        }
         ob_start();
         ?>
-        <div class="tci-usage-panel<?php echo $at_limit ? ' tci-usage-panel--limit' : ''; ?>">
-            <div>
-                <p>
-                    <strong><?php esc_html_e('Free plan', 'comic-books-fetcher'); ?></strong>
-                    <span aria-hidden="true"> · </span>
-                    <?php
-                    echo esc_html(sprintf(
-                        /* translators: 1: saved issue count, 2: Free collection limit. */
-                        __('%1$s of %2$s issues saved', 'comic-books-fetcher'),
-                        number_format_i18n($issue_count),
-                        number_format_i18n($limit)
-                    ));
-                    ?>
-                </p>
-
-                <div class="tci-export-tools">
-                    <?php echo TCS_Collection_CSV_Export::render_action(); ?>
-                </div>
-    
-                <?php if ($at_limit) : ?>
-                    <p><?php esc_html_e('Your Free collection is full. You can still edit or remove saved issues. To add more, make room or upgrade to Premium.', 'comic-books-fetcher'); ?></p>
-                <?php endif; ?>
+        <section class="tci-usage-panel" aria-label="<?php esc_attr_e('Collection plan', 'comic-books-fetcher'); ?>">
+            <div class="tci-usage-copy">
+                <p class="tci-usage-plan"><?php esc_html_e('Free plan', 'comic-books-fetcher'); ?></p>
+                <h2 class="tci-usage-count"><?php echo esc_html($count_label); ?></h2>
+                <p><?php echo esc_html($detail); ?></p>
             </div>
-    
-            <a class="tci-button tci-button-primary"
-                href="<?php echo esc_url(home_url('/membership/')); ?>">
-                    <?php esc_html_e('View Premium plans', 'comic-books-fetcher'); ?>
-            </a>
-        </div>
+            <div class="tci-usage-actions">
+                <a class="tci-button tci-button-primary"
+                    href="<?php echo esc_url(home_url('/comic-database/')); ?>">
+                    <span aria-hidden="true">＋</span>
+                    <?php esc_html_e('Add comics', 'comic-books-fetcher'); ?>
+                </a>
+                <a class="tci-button<?php if ($at_limit) echo ' tci-button-primary'; ?>"
+                   href="<?php echo esc_url(home_url('/membership/')); ?>"><?php esc_html_e('View Premium plans', 'comic-books-fetcher'); ?></a>
+            </div>
+        </section>
         <?php
-    
+
         return (string) ob_get_clean();
     }
 
@@ -561,7 +562,7 @@ class TCS_Collection_Inventory_View {
         <?php if (is_wp_error($locked)) : ?>
             <p role="alert">Your collection could not be loaded. Please refresh and try again.</p>
             <?php return; ?>
-        <?php elseif ($locked) : ?>
+        <?php elseif ($locked && $show_charts) : ?>
             <p>Your Free plan shows the first <?php echo (int) TCS_FREE_COLLECTION_LIMIT; ?> distinct issues you added.
                 Your remaining issues are saved and will be available again with Premium.</p>
         <?php endif; ?>

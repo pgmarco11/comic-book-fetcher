@@ -49,22 +49,17 @@ $search_placeholder = $is_chart
 
 ?>
 <div class="tci-shell" data-view="<?php echo esc_attr($view); ?>">
-    <header class="tci-heading">
-        <div>
-            <p class="tci-intro">Enjoy the covers. Keep the details in order.</p>
-        <h2
-            id="tci-chart-subtitle"
-            <?php if (!$is_chart) echo 'hidden'; ?>
-        >
-            <?php echo esc_html($chart_caption); ?>
-        </h2>
-        </div>
-        <a class="tci-button tci-button-primary" href="<?php echo esc_url(home_url('/comic-database/')); ?>"><span
-                aria-hidden="true">＋</span> Add comics</a>
-    </header>
-    <?php if ($has_premium): ?>
-        <div class="tci-export-tools">
+    <h2 id="tci-chart-subtitle" <?php if (!$is_chart) echo 'hidden'; ?>>
+        <?php echo esc_html($chart_caption); ?>
+    </h2>
+    <?php if ($has_premium) : ?>
+        <div class="tci-usage-actions tci-member-tools">   
             <?php echo TCS_Collection_CSV_Export::render_action(); ?>
+            <a class="tci-button tci-button-primary"
+                    href="<?php echo esc_url(home_url('/comic-database/')); ?>">
+                    <span aria-hidden="true">＋</span>
+                    <?php esc_html_e('Add comics', 'comic-books-fetcher'); ?>
+            </a>
         </div>
     <?php endif; ?>
     <div id="tci-collection-usage">
