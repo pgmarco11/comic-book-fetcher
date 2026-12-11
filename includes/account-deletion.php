@@ -35,8 +35,10 @@ add_shortcode('tcs_delete_account', static function (): string {
         if (!tcs_billing_allows_account_deletion($uid)) {
             return '<section class="tcs-membership-section tcs-account-deletion text-white">
                 <h2>Delete account</h2>
-                <p>Please Cancel Premium before deleting your account. Once cancellation
-                is confirmed, return here to continue.</p>
+                <p>Resolve your billing before deleting your account. If you see an
+                unfinished PayPal checkout above, select <strong>Discard unfinished
+                checkout</strong>. If you have a renewing Premium subscription, select
+                <strong>Cancel Premium</strong>. Then return here to delete your account.</p>
             </section>';
         }
 

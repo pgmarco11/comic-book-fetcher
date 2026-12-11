@@ -10,6 +10,10 @@ final class TCS_PayPal_Sandbox_Checkout {
         add_filter('the_content', [self::class, 'return_content'], 8);
         add_action('wp_ajax_tcs_paypal_activation_status', [self::class, 'activation_status']);
         add_action('admin_post_tcs_cancel_paypal', [self::class, 'cancel']);
+        add_action(
+            'admin_post_tcs_discard_paypal_checkout',
+            [self::class, 'discard_checkout']
+        );
         add_shortcode('tcs_paypal_checkout', [self::class, 'render']);
         add_action('admin_post_' . self::ACTION, [self::class, 'start']);
         add_action(
@@ -452,6 +456,39 @@ final class TCS_PayPal_Sandbox_Checkout {
                 continue;
             }
 
+            if (
+                ($record['mode'] ?? '') === 'merchant'
+                && ($record['state'] ?? '') === 'open'
+                && in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true)
+            ) {
+                $id = $record['id'];
+            
+                ob_start();
+                ?>
+                <section class="tcs-membership-section">
+                    <h3>Unfinished PayPal checkout</h3>
+                    <p>
+                        You started a <?php echo esc_html($interval); ?> Premium checkout.
+                        Discard it to choose another plan or continue with account deletion.
+                        Your collection stays saved when you discard checkout.
+                    </p>
+            
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                        <input type="hidden" name="action" value="tcs_discard_paypal_checkout">
+                        <input type="hidden" name="interval" value="<?php echo esc_attr($interval); ?>">
+                        <input type="hidden" name="subscription" value="<?php echo esc_attr($id); ?>">
+                        <?php wp_nonce_field('tcs_discard_paypal_checkout:' . $id); ?>
+            
+                        <button type="submit" class="btn tcs-membership-cancel">
+                            Discard unfinished checkout
+                        </button>
+                    </form>
+                </section>
+                <?php
+                $result['html'] .= ob_get_clean();
+                continue;
+            }
+
             if ($status === 'APPROVAL_PENDING') {
                 continue;
             }
@@ -504,6 +541,78 @@ final class TCS_PayPal_Sandbox_Checkout {
             $result['html'] .= ob_get_clean();
         }
         return $result;
+    }
+
+    public static function discard_checkout(): void {
+        $uid = get_current_user_id();
+        $interval = $_POST['interval'] ?? '';
+        $id = $_POST['subscription'] ?? '';
+    
+        if (
+            ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'
+            || !self::eligible($uid)
+            || !in_array($interval, ['monthly', 'annual'], true)
+            || !is_string($id)
+            || $id === ''
+        ) {
+            wp_die('Invalid checkout request.', '', ['response' => 403]);
+        }
+    
+        check_admin_referer('tcs_discard_paypal_checkout:' . $id);
+    
+        $discarded = false;
+    
+        try {
+            $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
+    
+            $lock->run(static function ($lock) use ($uid, $interval, $id, &$discarded) {
+                tcs_assert_checkout_account_exists($uid);
+                wp_cache_delete($uid, 'user_meta');
+    
+                $record = self::attempt($uid, $interval);
+    
+                if (
+                    ($record['id'] ?? '') !== $id
+                    || ($record['mode'] ?? '') !== 'merchant'
+                    || !in_array($record['state'] ?? '', ['open', 'superseded'], true)
+                ) {
+                    return;
+                }
+    
+                $subscription = self::owned_subscription($uid, $record);
+    
+                if (!in_array(
+                    $subscription['status'] ?? '',
+                    ['APPROVAL_PENDING', 'APPROVED'],
+                    true
+                )) {
+                    return;
+                }
+    
+                $lock->assert_owned();
+                $record['state'] = 'superseded';
+                self::save($uid, '_tcs_paypal_sandbox_' . $interval, $record);
+                self::save($uid, '_tcs_paypal_retired_' . $id, $record);
+                $discarded = true;
+            });
+        } catch (Throwable $error) {
+            wp_die(
+                'Could not confirm the checkout status. Refresh Manage Membership before retrying.',
+                '',
+                ['response' => 503, 'back_link' => true]
+            );
+        }
+    
+        if (!$discarded) {
+            wp_die(
+                'This checkout has changed. Refresh Manage Membership to see its current status.',
+                '',
+                ['response' => 409, 'back_link' => true]
+            );
+        }
+    
+        wp_safe_redirect(home_url('/manage-membership/'), 303);
+        exit;
     }
 
     public static function cancel(): void {
