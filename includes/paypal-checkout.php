@@ -12,6 +12,10 @@ final class TCS_PayPal_Sandbox_Checkout {
         add_action('admin_post_tcs_cancel_paypal', [self::class, 'cancel']);
         add_shortcode('tcs_paypal_checkout', [self::class, 'render']);
         add_action('admin_post_' . self::ACTION, [self::class, 'start']);
+        add_action(
+            'admin_post_tcs_confirm_paypal_subscription',
+            [self::class, 'confirm_subscription']
+        );
         add_action('rest_api_init', static function () {
             register_rest_route('tcs/v1', '/paypal-webhook', [
                 'methods' => 'POST',
@@ -19,6 +23,7 @@ final class TCS_PayPal_Sandbox_Checkout {
                 'callback' => [self::class, 'webhook'],
             ]);
         });
+
     }
 
     private static function setting(string $key): string {
@@ -30,10 +35,123 @@ final class TCS_PayPal_Sandbox_Checkout {
         return wp_get_environment_type() !== 'production' && $uid > 0
             && !get_user_meta($uid, '_tcs_email_pending', true);
     }
+    
 
     private static function plan(string $interval): string {
         return in_array($interval, ['monthly', 'annual'], true)
             ? self::setting(strtoupper($interval) . '_PLAN_ID') : '';
+    }
+
+    public static function confirm_subscription(): void {
+        $uid = get_current_user_id();
+        $interval = $_POST['interval'] ?? '';
+        $id = $_POST['subscription'] ?? '';
+    
+        if (
+            ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'
+            || !self::eligible($uid)
+            || !in_array($interval, ['monthly', 'annual'], true)
+            || !is_string($id)
+            || $id === ''
+        ) {
+            wp_die('Invalid PayPal confirmation.', '', ['response' => 403]);
+        }
+    
+        check_admin_referer('tcs_confirm_paypal_subscription:' . $id);
+    
+        $ready = false;
+        $notice = 'PayPal confirmation is temporarily unavailable.';
+    
+        try {
+            $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
+    
+            $lock->run(static function ($lock) use (
+                $uid, $interval, $id, &$ready, &$notice
+            ) {
+                tcs_assert_checkout_account_exists($uid);
+                wp_cache_delete($uid, 'user_meta');
+    
+                $key = '_tcs_paypal_sandbox_' . $interval;
+                $record = self::attempt($uid, $interval);
+    
+                if (
+                    ($record['id'] ?? '') !== $id
+                    || ($record['mode'] ?? '') !== 'merchant'
+                    || !in_array($record['state'] ?? '', ['open', 'activating', 'activated'], true)
+                ) {
+                    $notice = 'This checkout is no longer current. Return to checkout to continue.';
+                    return;
+                }
+    
+                $sub = self::owned_subscription($uid, $record);
+                $status = $sub['status'] ?? '';
+    
+                if ($status === 'ACTIVE') {
+                    $lock->assert_owned();
+                    $record['state'] = 'activated';
+                    self::save($uid, $key, $record);
+                    $ready = true;
+                    return;
+                }
+    
+                if ($record['state'] === 'activating') {
+                    $notice = 'An activation request was already sent. Check Manage Membership before retrying.';
+                    return;
+                }
+    
+                if ($record['state'] !== 'open' || $status !== 'APPROVED') {
+                    $notice = 'PayPal has not confirmed buyer approval for this checkout.';
+                    return;
+                }
+    
+                if (tcs_user_has_premium($uid)) {
+                    $notice = 'Your account already has Premium. Open Manage Membership.';
+                    return;
+                }
+    
+                // Save before the network call. A timeout may follow an accepted request.
+                $lock->assert_owned();
+                $record['state'] = 'activating';
+                self::save($uid, $key, $record);
+    
+                try {
+                    self::api(
+                        '/v1/billing/subscriptions/' . rawurlencode($id) . '/activate',
+                        ['reason' => 'Member confirmed Premium on The Collectible Spot.']
+                    );
+                } catch (Throwable $error) {
+                    // Reconcile against PayPal below even if the response was lost.
+                }
+    
+                $sub = self::owned_subscription($uid, $record);
+    
+                if (($sub['status'] ?? '') !== 'ACTIVE') {
+                    $notice = 'PayPal has not confirmed activation. Your subscription ID has been kept for reconciliation.';
+                    return;
+                }
+    
+                $lock->assert_owned();
+                $record['state'] = 'activated';
+                self::save($uid, $key, $record);
+                $ready = true;
+            });
+        } catch (Throwable $error) {
+            $notice = 'Could not verify the PayPal subscription. Check Manage Membership before retrying.';
+        }
+    
+        if (!$ready) {
+            wp_die(esc_html($notice), 'PayPal checkout', [
+                'response'  => 409,
+                'back_link' => true,
+            ]);
+        }
+    
+        wp_safe_redirect(add_query_arg([
+            'billing_interval'  => $interval,
+            'tcs_paypal_return' => '1',
+            'subscription_id'   => $id,
+        ], home_url('/premium-checkout/')), 303);
+        exit;
     }
 
     private static function request(string $path, array $args): array {
@@ -85,6 +203,56 @@ final class TCS_PayPal_Sandbox_Checkout {
         }
     }
 
+    private static function pending_checkout_actions(
+        string $from,
+        string $id,
+        bool $can_switch
+    ): string {
+        $to = $from === 'monthly' ? 'annual' : 'monthly';
+        $from_label = ucfirst($from);
+        $to_label = ucfirst($to);
+        $switch_action = 'tcs_paypal_switch:' . $id . ':' . $to;
+    
+        ob_start();
+        ?>
+        <section class="tcs-checkout-paypal" aria-label="Pending PayPal checkout">
+            <p>
+                You can resume your <?php echo esc_html($from); ?> PayPal checkout.
+                <?php if ($can_switch) : ?>
+                    You can also switch to the <?php echo esc_html($to); ?> plan.
+                <?php endif; ?>
+            </p>
+    
+            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                <input type="hidden" name="action" value="<?php echo esc_attr(self::ACTION); ?>">
+                <input type="hidden" name="billing_interval" value="<?php echo esc_attr($from); ?>">
+                <input type="hidden" name="_wpnonce"
+                       value="<?php echo esc_attr(wp_create_nonce(self::ACTION)); ?>">
+                <button type="submit" class="btn btn-outline-primary">
+                    Resume <?php echo esc_html($from_label); ?>
+                </button>
+            </form>
+    
+            <?php if ($can_switch) : ?>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                    <input type="hidden" name="action" value="<?php echo esc_attr(self::ACTION); ?>">
+                    <input type="hidden" name="billing_interval" value="<?php echo esc_attr($to); ?>">
+                    <input type="hidden" name="switch_from_id" value="<?php echo esc_attr($id); ?>">
+                    <input type="hidden" name="_wpnonce"
+                        value="<?php echo esc_attr(wp_create_nonce(self::ACTION)); ?>">
+                    <input type="hidden" name="switch_nonce"
+                        value="<?php echo esc_attr(wp_create_nonce($switch_action)); ?>">
+                    <button type="submit" class="btn btn-primary">
+                        Switch to <?php echo esc_html($to_label); ?>
+                    </button>
+                </form>
+            <?php endif; ?>
+
+        </section>
+        <?php
+        return (string) ob_get_clean();
+    }
+
     public static function render(): string {
         $uid = get_current_user_id();
         if (!self::eligible($uid) || isset($_GET['checkout_return'])) {
@@ -99,14 +267,72 @@ final class TCS_PayPal_Sandbox_Checkout {
         if (isset($_GET['tcs_paypal_return'])) {
             $attempt = self::attempt($uid, $interval);
             $id = $attempt['id'] ?? '';
-            $returned = $_GET['subscription_id'] ?? $id;
-            if (!$id || $returned !== $id) {
-                return '<p>We could not match this checkout to your account.</p>';
+            $returned = $_GET['subscription_id'] ?? '';
+        
+            if (
+                !is_string($returned)
+                || $returned === ''
+                || $returned !== $id
+                || ($attempt['state'] ?? '') === 'superseded'
+            ) {
+                return '<p>This PayPal checkout is no longer current. '
+                    . '<a href="' . esc_url(home_url('/premium-checkout/')) . '">'
+                    . 'Return to checkout</a>.</p>';
             }
+        
+            if (
+                ($attempt['mode'] ?? '') === 'merchant'
+                && ($attempt['state'] ?? '') === 'open'
+            ) {
+                $action = 'tcs_confirm_paypal_subscription';
+        
+                return '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">'
+                    . '<input type="hidden" name="action" value="' . esc_attr($action) . '">'
+                    . '<input type="hidden" name="interval" value="' . esc_attr($interval) . '">'
+                    . '<input type="hidden" name="subscription" value="' . esc_attr($id) . '">'
+                    . wp_nonce_field($action . ':' . $id, '_wpnonce', false, false)
+                    . '<p>Confirm your ' . esc_html($interval) . ' Premium subscription.</p>'
+                    . '<button type="submit" class="btn btn-primary">Activate '
+                    . esc_html(ucfirst($interval)) . ' Premium</button></form>';
+            }
+        
             return TCS_Premium_Activation::render(false, $interval, $id);
         }
         if (tcs_user_has_premium($uid)) {
             return '';
+        }
+        // Check the selected plan first, then the other plan.
+        $other_interval = $interval === 'monthly' ? 'annual' : 'monthly';
+
+        foreach ([$interval, $other_interval] as $saved_interval) {
+            $saved = self::attempt($uid, $saved_interval);
+
+            if (empty($saved['id'])) {
+                continue;
+            }
+
+            try {
+                $subscription = self::owned_subscription($uid, $saved);
+            } catch (Throwable $error) {
+                return '<p role="status">We could not check your existing PayPal checkout. Please refresh to try again.</p>';
+            }
+
+            $status = $subscription['status'] ?? '';
+            $is_merchant = ($saved['mode'] ?? '') === 'merchant';
+            $state = $saved['state'] ?? '';
+            $before_activation = in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true);
+            
+            if ($is_merchant && $state === 'superseded' && $before_activation) {
+                continue;
+            }
+            
+            if ($is_merchant && $state === 'open' && $before_activation) {
+                return self::pending_checkout_actions($saved_interval, $saved['id'], true);
+            }
+            
+            if (!$is_merchant && $status === 'APPROVAL_PENDING') {
+                return self::pending_checkout_actions($saved_interval, $saved['id'], false);
+            }
         }
         return '<form class="tcs-checkout-paypal" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">'
             . '<input type="hidden" name="action" value="' . self::ACTION . '">'
@@ -141,6 +367,18 @@ final class TCS_PayPal_Sandbox_Checkout {
             }
     
             $subscription = self::owned_subscription($uid, $record);
+
+            if (
+                ($record['mode'] ?? '') === 'merchant'
+                && ($record['state'] ?? '') === 'superseded'
+                && in_array(
+                    $subscription['status'] ?? '',
+                    ['APPROVAL_PENDING', 'APPROVED'],
+                    true
+                )
+            ) {
+                continue;
+            }
     
             if (!in_array($subscription['status'] ?? '', ['CANCELLED', 'EXPIRED'], true)) {
                 return false;
@@ -206,6 +444,14 @@ final class TCS_PayPal_Sandbox_Checkout {
                 continue;
             }
             $status = $sub['status'] ?? '';
+            if (
+                ($record['mode'] ?? '') === 'merchant'
+                && ($record['state'] ?? '') === 'superseded'
+                && in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true)
+            ) {
+                continue;
+            }
+
             if ($status === 'APPROVAL_PENDING') {
                 continue;
             }
@@ -304,24 +550,167 @@ final class TCS_PayPal_Sandbox_Checkout {
         if (!is_string($interval) || !self::plan($interval)) {
             wp_die('Choose Monthly or Annually.', '', ['response' => 400]);
         }
+
+        $switch_id = '';
+
+        if (isset($_POST['switch_from_id'])) {
+            $raw_id = $_POST['switch_from_id'];
+
+            if (!is_string($raw_id) || $raw_id === '') {
+                wp_die('Invalid PayPal switch request.', '', ['response' => 400]);
+            }
+
+            $switch_id = wp_unslash($raw_id);
+            check_admin_referer(
+                'tcs_paypal_switch:' . $switch_id . ':' . $interval,
+                'switch_nonce'
+            );
+        }
+
         $url = '';
+        $checkout_notice = '';
+
         try {
             $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
-            $lock->run(static function ($lock) use ($uid, $interval, &$url) {
+
+            $lock->run(static function ($lock) use ($uid, $interval, $switch_id, &$url, &$checkout_notice) {
                 tcs_assert_checkout_account_exists($uid);
-                if (tcs_user_has_premium($uid)) {
-                    throw new RuntimeException('Already Premium.');
-                }
-                $key = '_tcs_paypal_sandbox_' . $interval;
-                $attempt = get_user_meta($uid, $key, true);
-                if (!empty($attempt['id'])) {
-                    $sub = self::api('/v1/billing/subscriptions/' . rawurlencode($attempt['id']));
-                    if (in_array($sub['status'] ?? '', ['CANCELLED', 'EXPIRED'], true)) {
-                        $attempt = [];
+
+                // Another request may have saved an attempt while this one waited.
+                wp_cache_delete($uid, 'user_meta');
+
+                if ($switch_id !== '') {
+                    $from_interval = $interval === 'annual' ? 'monthly' : 'annual';
+                    $source = self::attempt($uid, $from_interval);
+                
+                    if (($source['id'] ?? '') !== $switch_id) {
+                        $checkout_notice = 'Your PayPal checkout has changed. Refresh checkout before switching plans.';
+                        return;
                     }
                 }
+
+                if (tcs_user_has_premium($uid)) {
+                    $url = home_url('/manage-membership/');
+                    return;
+                }
+
+                $key = '_tcs_paypal_sandbox_' . $interval;
+                $attempt = [];
+                $sub = [];
+
+                foreach (['monthly', 'annual'] as $saved_interval) {
+                    $saved_key = '_tcs_paypal_sandbox_' . $saved_interval;
+
+                    if (!metadata_exists('user', $uid, $saved_key)) {
+                        continue;
+                    }
+
+                    $saved = self::attempt($uid, $saved_interval);
+
+                    if (empty($saved['id']) || empty($saved['ref']) || empty($saved['plan'])) {
+                        $checkout_notice = 'We could not confirm your earlier PayPal checkout. Please contact support before starting another subscription.';
+                        return;
+                    }
+
+                    // Also verifies the member, checkout reference, and plan ID.
+                    $subscription = self::owned_subscription($uid, $saved);
+                    $status = $subscription['status'] ?? '';
+
+                    $is_merchant = ($saved['mode'] ?? '') === 'merchant';
+                    $state = $saved['state'] ?? '';
+                    $before_activation = in_array(
+                        $status,
+                        ['APPROVAL_PENDING', 'APPROVED'],
+                        true
+                    );
+
+                    if ($is_merchant && $state === 'superseded' && $before_activation) {
+                        // This ID can never be activated by our return handler.
+                        // If the member switches back to this interval, create a fresh attempt.
+                        continue;
+                    }
+
+                    if (
+                        $is_merchant
+                        && $state === 'open'
+                        && $before_activation
+                        && $saved_interval !== $interval
+                        && $switch_id !== ''
+                        && $switch_id === $saved['id']
+                    ) {
+                        $lock->assert_owned();
+
+                        $saved['state'] = 'superseded';
+                        self::save($uid, $saved_key, $saved);
+
+                        // Preserve the ID even if a future checkout replaces this interval's record.
+                        self::save($uid, '_tcs_paypal_retired_' . $saved['id'], $saved);
+
+                        continue;
+                    }
+
+                    if (
+                        $is_merchant
+                        && $state === 'activating'
+                        && !in_array($status, ['ACTIVE', 'CANCELLED', 'EXPIRED'], true)
+                    ) {
+                        $checkout_notice = 'PayPal is confirming your previous activation. Please check its status before switching plans.';
+                        return;
+                    }
+
+                    if (in_array($status, ['CANCELLED', 'EXPIRED'], true)) {
+                        continue;
+                    }
+
+                    if ($saved_interval !== $interval) {
+                        if (in_array($status, ['ACTIVE', 'APPROVED', 'SUSPENDED'], true)) {
+                            $url = home_url('/manage-membership/');
+                            return;
+                        }
+
+                        if ($status !== 'APPROVAL_PENDING') {
+                            $checkout_notice = 'PayPal could not confirm that your earlier checkout is closed. Please try again later.';
+                            return;
+                        }
+
+                        // An ordinary checkout submission never cancels another checkout.
+                        // Send the member to the page that displays Resume and Switch.
+                        if ($switch_id === '') {
+                            $url = add_query_arg(
+                                'billing_interval',
+                                $interval,
+                                home_url('/premium-checkout/')
+                            );
+                            return;
+                        }
+
+                        $checkout_notice = sprintf(
+                            'Your earlier %s PayPal checkout is still open. You can resume it from checkout.',
+                            $saved_interval
+                        );
+                        return;
+                    }
+
+                    if (!in_array($status, ['APPROVAL_PENDING', 'APPROVED', 'ACTIVE'], true)) {
+                        $checkout_notice = 'Your existing PayPal subscription needs attention. Check Manage Membership before continuing.';
+                        return;
+                    }
+
+                    // Let the existing redirect logic resume this subscription.
+                    // Finish checking the other interval before issuing any link.
+                    $attempt = $saved;
+                    $sub = $subscription;
+                }
+
+                $lock->assert_owned();
+
                 if (empty($attempt['ref'])) {
-                    $attempt = ['ref' => wp_generate_uuid4(), 'plan' => self::plan($interval)];
+                    $attempt = [
+                        'ref'   => wp_generate_uuid4(),
+                        'plan'  => self::plan($interval),
+                        'mode'  => 'merchant',
+                        'state' => 'open',
+                    ];
                     self::save($uid, $key, $attempt);
                 }
                 if (empty($attempt['id'])) {
@@ -330,9 +719,11 @@ final class TCS_PayPal_Sandbox_Checkout {
                         'plan_id' => $attempt['plan'],
                         'custom_id' => $uid . ':' . $attempt['ref'],
                         'application_context' => [
-                            'user_action' => 'SUBSCRIBE_NOW',
+                            'user_action' => ($attempt['mode'] ?? '') === 'merchant'
+                                ? 'CONTINUE'
+                                : 'SUBSCRIBE_NOW',
                             'return_url' => add_query_arg('tcs_paypal_return', '1', $page),
-                            'cancel_url' => $page,
+                            'cancel_url' => add_query_arg('tcs_paypal_back', '1', $page),
                         ],
                     ], ['PayPal-Request-Id' => $attempt['ref'], 'Prefer' => 'return=representation']);
                     if (empty($sub['id'])) {
@@ -350,8 +741,21 @@ final class TCS_PayPal_Sandbox_Checkout {
                         return;
                     }
                 }
-                $url = add_query_arg(['billing_interval' => $interval, 'tcs_paypal_return' => 1], home_url('/premium-checkout/'));
+                $url = add_query_arg([
+                    'billing_interval'  => $interval,
+                    'tcs_paypal_return' => '1',
+                    'subscription_id'   => $attempt['id'],
+                ], home_url('/premium-checkout/'));
+
             });
+            if ($checkout_notice !== '') {
+                wp_die(
+                    esc_html($checkout_notice),
+                    'PayPal checkout',
+                    ['response' => 409, 'back_link' => true]
+                );
+            }
+
             if (!$url) {
                 throw new RuntimeException('Checkout busy.');
             }
