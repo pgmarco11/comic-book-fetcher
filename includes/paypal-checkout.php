@@ -126,12 +126,28 @@ final class TCS_PayPal_Sandbox_Checkout {
         return $content;
     }
 
-    private static function attempt(int $uid, string $interval): array {
-        if (!in_array($interval, ['monthly', 'annual'], true)) {
-            return [];
+    public static function billing_allows_deletion(int $uid): bool {
+        foreach (['monthly', 'annual'] as $interval) {
+            $key = '_tcs_paypal_sandbox_' . $interval;
+    
+            if (!metadata_exists('user', $uid, $key)) {
+                continue;
+            }
+    
+            $record = self::attempt($uid, $interval);
+    
+            if (empty($record['id'])) {
+                throw new RuntimeException('PayPal checkout is unresolved.');
+            }
+    
+            $subscription = self::owned_subscription($uid, $record);
+    
+            if (!in_array($subscription['status'] ?? '', ['CANCELLED', 'EXPIRED'], true)) {
+                return false;
+            }
         }
-        $record = get_user_meta($uid, '_tcs_paypal_sandbox_' . $interval, true);
-        return is_array($record) ? $record : [];
+    
+        return true;
     }
 
     public static function activation_status(): void {
@@ -152,6 +168,14 @@ final class TCS_PayPal_Sandbox_Checkout {
         } catch (Throwable $error) {
             wp_send_json_error(['message' => 'PayPal confirmation is temporarily unavailable.'], 503);
         }
+    }
+
+    private static function attempt(int $uid, string $interval): array {
+        if (!in_array($interval, ['monthly', 'annual'], true)) {
+            return [];
+        }
+        $record = get_user_meta($uid, '_tcs_paypal_sandbox_' . $interval, true);
+        return is_array($record) ? $record : [];
     }
 
     private static function owned_subscription(int $uid, array $record): array {
@@ -213,6 +237,12 @@ final class TCS_PayPal_Sandbox_Checkout {
                         <p>Cancel future PayPal payments. Your paid access continues through the current billing period.</p>
                         <details>
                             <summary class="btn tcs-membership-cancel">Cancel Premium</summary>
+                            <p>Are you sure you want to stop renewal? Your account and collection stay saved.
+                                <?php if ($until > time()) : ?>
+                                    You can use Premium through <?php echo esc_html(wp_date(get_option('date_format'), $until)); ?>.
+                                <?php endif; ?>
+                            </p>
+                            <a href="<?php echo esc_url(home_url('/manage-membership/')); ?>">Keep subscription</a>
                             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                                 <input type="hidden" name="action" value="tcs_cancel_paypal">
                                 <input type="hidden" name="interval" value="<?php echo esc_attr($interval); ?>">
@@ -254,7 +284,16 @@ final class TCS_PayPal_Sandbox_Checkout {
         wp_safe_redirect(home_url('/manage-membership/'), 303);
         exit;
     }
+    
 
+    public static function stop_billing_for_deletion(int $uid): void {
+        if (!self::billing_allows_deletion($uid)) {
+            throw new RuntimeException(
+                'Cancel your PayPal subscription before deleting your account.'
+            );
+        }
+    }
+    
     public static function start(): void {
         $uid = get_current_user_id();
         if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !self::eligible($uid)) {
@@ -269,6 +308,7 @@ final class TCS_PayPal_Sandbox_Checkout {
         try {
             $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
             $lock->run(static function ($lock) use ($uid, $interval, &$url) {
+                tcs_assert_checkout_account_exists($uid);
                 if (tcs_user_has_premium($uid)) {
                     throw new RuntimeException('Already Premium.');
                 }

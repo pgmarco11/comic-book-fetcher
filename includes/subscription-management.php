@@ -369,8 +369,10 @@ final class TCS_Subscription_Management {
                                         </p>
     
                                         <p>
-                                            This stops renewal at the end
-                                            of the current billing period.
+                                            Your account and collection stay saved.
+                                            <?php if ($subscription->status === 'active' && $date > time()) : ?>
+                                                You can use Premium through <?php echo esc_html(wp_date(get_option('date_format'), $date)); ?>.
+                                            <?php endif; ?>
                                         </p>
     
                                         <form
@@ -441,6 +443,27 @@ final class TCS_Subscription_Management {
         <?php
     
         return (string) ob_get_clean();
+    }
+
+    public static function deletion_access_end(int $uid): int {
+        $until = (int) get_user_meta($uid, '_tcs_paypal_sandbox_until', true);
+        foreach (self::subscriptions($uid) as $sub) {
+            if ($sub->status === 'active') {
+                $end = self::period_end($sub);
+                $until = max($until, $sub->cancel_at ? min($end, (int) $sub->cancel_at) : $end);
+            }
+        }
+        return $until;
+    }
+
+    public static function deletion_allowed_for_subscription(
+        \Stripe\Subscription $subscription
+    ): bool {
+        return in_array(
+            $subscription->status,
+            ['canceled', 'incomplete_expired'],
+            true
+        ) || self::cancellation_pending($subscription);
     }
 
     private static function period_end(

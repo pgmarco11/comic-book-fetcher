@@ -21,6 +21,7 @@ final class TCS_Premium_Checkout_Sessions {
                 TCS_Collection_Import_Lock $lock
             ) use ($user_id, $interval, $price_id): array {
 
+                tcs_assert_checkout_account_exists($user_id);
                 $stripe = TCS_Subscription_Management::client();
 
                 for ($pass = 0; $pass < 3; $pass++) {
@@ -391,6 +392,56 @@ final class TCS_Premium_Checkout_Sessions {
                 );
             }
         );
+    }
+
+    public static function stop_billing_for_deletion(int $uid): void {
+        $saved = get_user_meta($uid, self::META, true);
+        $key = '_tcs_stripe_test_subscriptions';
+        if (metadata_exists('user', $uid, $key) && !is_array(get_user_meta($uid, $key, true))) {
+            throw new RuntimeException('Invalid Stripe subscription record.');
+        }
+        $subscriptions = TCS_Subscription_Management::subscriptions($uid);
+        $has_checkout = metadata_exists('user', $uid, self::META);
+        if (!$has_checkout && !$subscriptions) {
+            return;
+        }
+        $stripe = TCS_Subscription_Management::client();
+        if ($has_checkout) {
+            if (!is_array($saved) || empty($saved['session_id'])) {
+                throw new RuntimeException('Resolve the pending Stripe checkout first.');
+            }
+            $session = $stripe->checkout->sessions->retrieve($saved['session_id'], []);
+            self::validate($session, $uid);
+            if ($session->status === 'open') {
+                $stripe->checkout->sessions->expire($session->id, []);
+                $session = $stripe->checkout->sessions->retrieve($session->id, []);
+                self::validate($session, $uid);
+            }
+            if ($session->status === 'complete' && is_string($session->subscription)) {
+                $sub = $stripe->subscriptions->retrieve($session->subscription, []);
+                self::validate_owner($sub, $uid);
+                $subscriptions[$sub->id] = $sub;
+            } elseif ($session->status !== 'expired') {
+                throw new RuntimeException('Stripe checkout is unresolved.');
+            }
+        }
+
+        foreach ($subscriptions as $subscription) {
+            if (!TCS_Subscription_Management::deletion_allowed_for_subscription($subscription)) {
+                throw new RuntimeException('Cancel Premium before deleting your account.');
+            }
+        }
+        
+        foreach ($subscriptions as $sub) {
+            if (in_array($sub->status, ['canceled', 'incomplete_expired'], true)) {
+                continue;
+            }
+            $stripe->subscriptions->cancel($sub->id, ['prorate' => false, 'invoice_now' => false]);
+            $confirmed = $stripe->subscriptions->retrieve($sub->id, []);
+            if ($confirmed->status !== 'canceled') {
+                throw new RuntimeException('Stripe cancellation is unconfirmed.');
+            }
+        }
     }
 
     public static function reconcile_activation(int $user_id): void {
