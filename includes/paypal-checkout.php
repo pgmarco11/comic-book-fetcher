@@ -627,14 +627,70 @@ final class TCS_PayPal_Sandbox_Checkout {
         check_admin_referer('tcs_cancel_paypal:' . $id);
         try {
             $sub = self::owned_subscription($uid, $record);
-            if (in_array($sub['status'], ['ACTIVE', 'SUSPENDED'], true)) {
-                // Preserve the latest paid period before PayPal removes the next billing date.
-                self::sync($id, $uid);
-                self::api('/v1/billing/subscriptions/' . rawurlencode($id) . '/cancel',
-                    ['reason' => 'Member requested cancellation on The Collectible Spot.']);
+            $status = $sub['status'] ?? '';
+        
+            if ($status === 'ACTIVE') {
+                if (!self::sync($id, $uid)) {
+                    wp_die(
+                        'Your paid-through date could not be verified. Cancellation was not submitted. Please try again.',
+                        '',
+                        ['response' => 503, 'back_link' => true]
+                    );
+                }
+            } elseif ($status === 'SUSPENDED') {
+                // sync() requires ACTIVE. Verify the saved period for the
+                // provider's most recent payment instead.
+                $payment = $sub['billing_info']['last_payment'] ?? [];
+                $paid = strtotime($payment['time'] ?? '') ?: 0;
+        
+                wp_cache_delete($uid, 'user_meta');
+                $current = self::attempt($uid, $interval);
+                $paid_until = (int) ($current['paid_until'] ?? 0);
+                $account_until = (int) get_user_meta($uid, self::UNTIL, true);
+        
+                if (
+                    ($current['id'] ?? '') !== $id
+                    || !$paid
+                    || (int) ($current['last_paid_at'] ?? 0) !== $paid
+                    || $paid_until <= $paid
+                    || ($paid_until > time() && $account_until < $paid_until)
+                ) {
+                    wp_die(
+                        'We need to verify the billing history for this suspended subscription before canceling it. Your account and collection are saved.',
+                        '',
+                        ['response' => 409, 'back_link' => true]
+                    );
+                }
+            } elseif (!in_array($status, ['CANCELLED', 'EXPIRED'], true)) {
+                wp_die(
+                    'This subscription cannot be canceled from its current state. Refresh Manage Membership.',
+                    '',
+                    ['response' => 409, 'back_link' => true]
+                );
+            }
+        
+            if (in_array($status, ['ACTIVE', 'SUSPENDED'], true)) {
+                try {
+                    self::api(
+                        '/v1/billing/subscriptions/' . rawurlencode($id) . '/cancel',
+                        ['reason' => 'Member requested cancellation on The Collectible Spot.']
+                    );
+                } catch (Throwable $error) {
+                    // The POST may have reached PayPal even if its response was lost.
+                    // The fresh lookup below determines the result.
+                }
+        
+                $confirmed = self::owned_subscription($uid, $record);
+                if (!in_array($confirmed['status'] ?? '', ['CANCELLED', 'EXPIRED'], true)) {
+                    throw new RuntimeException('PayPal has not confirmed cancellation.');
+                }
             }
         } catch (Throwable $error) {
-            wp_die('Could not confirm cancellation. Return to Manage Membership and check the PayPal status.', '', ['response' => 503]);
+            wp_die(
+                'Cancellation could not be confirmed. Check Manage Membership before retrying.',
+                '',
+                ['response' => 503, 'back_link' => true]
+            );
         }
         wp_safe_redirect(home_url('/manage-membership/'), 303);
         exit;
@@ -910,15 +966,52 @@ final class TCS_PayPal_Sandbox_Checkout {
         if ($until <= time()) {
             return false;
         }
+        $plan_id = $sub['plan_id'] ?? '';
+        $persisted = false;
         $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
-        $lock->run(static function ($lock) use ($uid, $until) {
+        
+        $lock->run(static function ($lock) use (
+            $uid, $interval, $id, $ref, $plan_id, $paid, $until, &$persisted
+        ) {
             $lock->assert_owned();
-            if ($until > (int) get_user_meta($uid, self::UNTIL, true)) {
-                self::save($uid, self::UNTIL, (string) $until);
+            tcs_assert_checkout_account_exists($uid);
+            wp_cache_delete($uid, 'user_meta');
+        
+            $key = '_tcs_paypal_sandbox_' . $interval;
+            $current = self::attempt($uid, $interval);
+        
+            if (
+                ($current['id'] ?? '') !== $id
+                || ($current['ref'] ?? '') !== $ref
+                || ($current['plan'] ?? '') !== $plan_id
+                || ($current['state'] ?? '') === 'superseded'
+            ) {
+                error_log(sprintf(
+                    'TCS PayPal billing review: paid subscription %s no longer matches the current %s attempt for user %d.',
+                    $id, $interval, $uid
+                ));
+                return;
             }
+        
+            // Keep the verified period for this particular subscription.
+            // A late event for an older payment must not overwrite a newer one.
+            if ($paid >= (int) ($current['last_paid_at'] ?? 0)) {
+                $current['last_paid_at'] = $paid;
+                $current['paid_until'] = max((int) ($current['paid_until'] ?? 0), $until);
+                self::save($uid, $key, $current);
+            }
+        
+            // This account-wide value is what membership.php reads for access.
+            $verified_until = (int) ($current['paid_until'] ?? 0);
+            if ($verified_until > (int) get_user_meta($uid, self::UNTIL, true)) {
+                self::save($uid, self::UNTIL, (string) $verified_until);
+            }
+        
             delete_user_meta($uid, '_tcs_needs_plan_choice');
+            $persisted = $verified_until >= $until;
         });
-        return true;
+        
+        return $persisted;
     }
 
     public static function webhook(WP_REST_Request $request) {
