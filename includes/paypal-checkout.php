@@ -772,12 +772,47 @@ final class TCS_PayPal_Sandbox_Checkout {
 
                     $saved = self::attempt($uid, $saved_interval);
 
-                    if (empty($saved['id']) || empty($saved['ref']) || empty($saved['plan'])) {
-                        $checkout_notice = 'We could not confirm your earlier PayPal checkout. Please contact support before starting another subscription.';
+                    if (empty($saved['ref']) || empty($saved['plan'])) {
+                        $checkout_notice = 'We could not identify your earlier PayPal checkout. Please contact support before starting another subscription.';
                         return;
                     }
+                    
+                    if (empty($saved['id'])) {
+                        if ($saved_interval !== $interval) {
+                            $checkout_notice = sprintf(
+                                'Your earlier %s PayPal checkout is unresolved. Please select the %s plan to check it before switching plans.',
+                                $saved_interval,
+                                $saved_interval
+                            );
+                            return;
+                        }
+                    
+                        $payload = $saved['create_payload'] ?? [];
+                        $started_at = (int) ($saved['create_started_at'] ?? 0);
+                        $age = time() - $started_at;
+                    
+                        $can_retry = ($saved['mode'] ?? '') === 'merchant'
+                            && ($saved['state'] ?? '') === 'open'
+                            && $started_at > 0
+                            && $age >= 0
+                            && $age < 71 * HOUR_IN_SECONDS
+                            && is_array($payload)
+                            && ($payload['plan_id'] ?? '') === $saved['plan']
+                            && ($payload['custom_id'] ?? '') === $uid . ':' . $saved['ref']
+                            && ($payload['application_context']['user_action'] ?? '') === 'CONTINUE'
+                            && !empty($payload['application_context']['return_url'])
+                            && !empty($payload['application_context']['cancel_url']);
+                    
+                        if (!$can_retry) {
+                            $checkout_notice = 'We could not safely retry your earlier PayPal checkout. Please contact support before starting another subscription.';
+                            return;
+                        }
+                    
+                        $attempt = $saved;
+                        continue;
+                    }
 
-                    // Also verifies the member, checkout reference, and plan ID.
+                    // Also verifies the member, checkout reference, and plan ID.   
                     $subscription = self::owned_subscription($uid, $saved);
                     $status = $subscription['status'] ?? '';
 
@@ -870,31 +905,61 @@ final class TCS_PayPal_Sandbox_Checkout {
                 $lock->assert_owned();
 
                 if (empty($attempt['ref'])) {
+                    $ref = wp_generate_uuid4();
+                    $plan = self::plan($interval);
+                    $page = add_query_arg(
+                        'billing_interval',
+                        $interval,
+                        home_url('/premium-checkout/')
+                    );
+                
                     $attempt = [
-                        'ref'   => wp_generate_uuid4(),
-                        'plan'  => self::plan($interval),
-                        'mode'  => 'merchant',
-                        'state' => 'open',
+                        'ref'               => $ref,
+                        'plan'              => $plan,
+                        'mode'              => 'merchant',
+                        'state'             => 'open',
+                        'create_started_at' => time(),
+                        'create_payload'    => [
+                            'plan_id'   => $plan,
+                            'custom_id' => $uid . ':' . $ref,
+                            'application_context' => [
+                                'user_action' => 'CONTINUE',
+                                'return_url'  => add_query_arg('tcs_paypal_return', '1', $page),
+                                'cancel_url'  => add_query_arg('tcs_paypal_back', '1', $page),
+                            ],
+                        ],
                     ];
+                
                     self::save($uid, $key, $attempt);
                 }
                 if (empty($attempt['id'])) {
-                    $page = add_query_arg('billing_interval', $interval, home_url('/premium-checkout/'));
-                    $sub = self::api('/v1/billing/subscriptions', [
-                        'plan_id' => $attempt['plan'],
-                        'custom_id' => $uid . ':' . $attempt['ref'],
-                        'application_context' => [
-                            'user_action' => ($attempt['mode'] ?? '') === 'merchant'
-                                ? 'CONTINUE'
-                                : 'SUBSCRIBE_NOW',
-                            'return_url' => add_query_arg('tcs_paypal_return', '1', $page),
-                            'cancel_url' => add_query_arg('tcs_paypal_back', '1', $page),
-                        ],
-                    ], ['PayPal-Request-Id' => $attempt['ref'], 'Prefer' => 'return=representation']);
-                    if (empty($sub['id'])) {
-                        throw new RuntimeException('Missing subscription ID.');
+                    $payload = $attempt['create_payload'];
+                
+                    $lock->assert_owned();
+                    $sub = self::api('/v1/billing/subscriptions', $payload, [
+                        'PayPal-Request-Id' => $attempt['ref'],
+                        'Prefer'            => 'return=representation',
+                    ]);
+                
+                    $id = $sub['id'] ?? '';
+                    if (!is_string($id) || $id === '') {
+                        throw new RuntimeException('Missing PayPal subscription ID.');
                     }
-                    $attempt['id'] = $sub['id'];
+                
+                    // Set the ID in memory so owned_subscription() can look it up if needed.
+                    $attempt['id'] = $id;
+                
+                    if (!isset($sub['custom_id'], $sub['plan_id'])) {
+                        $sub = self::owned_subscription($uid, $attempt);
+                    }
+                
+                    if (
+                        $sub['custom_id'] !== $payload['custom_id']
+                        || $sub['plan_id'] !== $payload['plan_id']
+                    ) {
+                        throw new RuntimeException('PayPal returned a different checkout or plan.');
+                    }
+                
                     $lock->assert_owned();
                     self::save($uid, $key, $attempt);
                 }
