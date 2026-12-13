@@ -715,6 +715,73 @@ final class TCS_PayPal_Sandbox_Checkout {
         }
     }
 
+    private static function billing_history_key(string $id): string {
+        return '_tcs_paypal_sandbox_billed_' . hash('sha256', $id);
+    }
+
+    private static function interval_for_sale(
+        int $uid,
+        string $id,
+        string $ref,
+        string $plan,
+        string $sale_id
+    ): string {
+        if ($plan === '' || $sale_id === '') {
+            return '';
+        }
+    
+        // Discarded checkouts have their own marker in this plugin.
+        if (metadata_exists('user', $uid, '_tcs_paypal_retired_' . $id)) {
+            return '';
+        }
+    
+        foreach (['monthly', 'annual'] as $interval) {
+            $attempt = self::attempt($uid, $interval);
+    
+            if (($attempt['id'] ?? '') !== $id) {
+                continue;
+            }
+    
+            if (($attempt['ref'] ?? '') !== $ref
+                || ($attempt['plan'] ?? '') !== $plan
+                || ($attempt['state'] ?? '') === 'superseded'
+            ) {
+                return '';
+            }
+    
+            return $interval;
+        }
+    
+        $history_key = self::billing_history_key($id);
+    
+        if (metadata_exists('user', $uid, $history_key)) {
+            $proof = get_user_meta($uid, $history_key, true);
+        } else {
+            $row = get_option(self::sale_option($sale_id), null);
+    
+            if (!is_array($row)
+                || !in_array($row['state'] ?? '', ['pending', 'ready', 'applied'], true)
+                || ($row['verified']['sale_id'] ?? '') !== $sale_id
+            ) {
+                return '';
+            }
+    
+            $proof = $row['verified'];
+        }
+    
+        if (!is_array($proof)
+            || ($proof['uid'] ?? null) !== $uid
+            || ($proof['subscription_id'] ?? '') !== $id
+            || ($proof['ref'] ?? '') !== $ref
+            || ($proof['plan'] ?? '') !== $plan
+            || !in_array($proof['interval'] ?? '', ['monthly', 'annual'], true)
+        ) {
+            return '';
+        }
+    
+        return $proof['interval'];
+    }
+
     private static function attempt(int $uid, string $interval): array {
         if (!in_array($interval, ['monthly', 'annual'], true)) {
             return [];
@@ -1281,6 +1348,29 @@ final class TCS_PayPal_Sandbox_Checkout {
                     }
 
                     if (in_array($status, ['CANCELLED', 'EXPIRED'], true)) {
+                        if ($saved_interval === $interval && $state !== 'superseded') {
+                            $history_key = self::billing_history_key($saved['id']);
+                            $identity = [
+                                'uid'             => $uid,
+                                'interval'        => $saved_interval,
+                                'subscription_id' => $saved['id'],
+                                'ref'             => $saved['ref'],
+                                'plan'            => $saved['plan'],
+                            ];
+                    
+                            $lock->assert_owned();
+                    
+                            if (metadata_exists('user', $uid, $history_key)) {
+                                if (get_user_meta($uid, $history_key, true) !== $identity) {
+                                    throw new RuntimeException(
+                                        'The saved PayPal subscription history conflicts with this checkout.'
+                                    );
+                                }
+                            } else {
+                                self::save($uid, $history_key, $identity);
+                            }
+                        }
+                    
                         continue;
                     }
 
@@ -1475,13 +1565,14 @@ final class TCS_PayPal_Sandbox_Checkout {
         string $ref,
         string $plan_id,
         int $paid,
-        int $until
+        int $until,
+        string $sale_id = ''
     ): bool {
         $persisted = false;
         $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
         
         $lock->run(static function ($lock) use (
-            $uid, $interval, $id, $ref, $plan_id, $paid, $until, &$persisted
+            $uid, $interval, $id, $ref, $plan_id, $paid, $until, $sale_id, &$persisted
         ) {
             $lock->assert_owned();
             tcs_assert_checkout_account_exists($uid);
@@ -1489,6 +1580,33 @@ final class TCS_PayPal_Sandbox_Checkout {
         
             $key = '_tcs_paypal_sandbox_' . $interval;
             $current = self::attempt($uid, $interval);
+
+            if ($sale_id !== '' && ($current['id'] ?? '') !== $id) {
+                // Only the verified-sale workflow supplies a sale ID.
+                // Recheck ownership after acquiring the member lock because checkout
+                // may have replaced the interval since the webhook first looked it up.
+                $original_interval = self::interval_for_sale(
+                    $uid, $id, $ref, $plan_id, $sale_id
+                );
+            
+                if ($original_interval !== $interval || $paid <= 0 || $until <= $paid) {
+                    return;
+                }
+            
+                $account_until = (int) get_user_meta($uid, self::UNTIL, true);
+            
+                if ($until > $account_until) {
+                    $lock->assert_owned();
+                    self::save($uid, self::UNTIL, (string) $until);
+                }
+            
+                if ($until > time()) {
+                    delete_user_meta($uid, '_tcs_needs_plan_choice');
+                }
+            
+                $persisted = true;
+                return;
+            }
         
             if (
                 ($current['id'] ?? '') !== $id
@@ -1645,7 +1763,8 @@ final class TCS_PayPal_Sandbox_Checkout {
                 $sale['ref'],
                 $sale['plan'],
                 (int) $sale['paid_at'],
-                (int) $row['until']
+                (int) $row['until'],
+                $sale_id
             )) {
                 return;
             }
@@ -1688,24 +1807,12 @@ final class TCS_PayPal_Sandbox_Checkout {
         }
     
         $uid = (int) $owner;
-        $interval = '';
-        $record = [];
-    
-        foreach (['monthly', 'annual'] as $candidate) {
-            $saved = self::attempt($uid, $candidate);
-    
-            if (($saved['id'] ?? '') === $id
-                && ($saved['ref'] ?? '') === $ref
-                && !empty($saved['plan'])
-                && $saved['plan'] === ($sub['plan_id'] ?? '')
-                && ($saved['state'] ?? '') !== 'superseded'
-            ) {
-                $interval = $candidate;
-                $record = $saved;
-                break;
-            }
-        }
-    
+        $plan = (string) ($sub['plan_id'] ?? '');
+        
+        wp_cache_delete($uid, 'user_meta');
+        
+        $interval = self::interval_for_sale($uid, $id, $ref, $plan, $sale_id);
+        
         if ($interval === '') {
             return false;
         }
@@ -1756,7 +1863,7 @@ final class TCS_PayPal_Sandbox_Checkout {
             'subscription_id' => $id,
             'uid'             => $uid,
             'ref'             => $ref,
-            'plan'            => $record['plan'],
+            'plan'            => $plan,
             'interval'        => $interval,
             'paid_at'         => $paid,
             'amount'          => (string) $gross['value'],
