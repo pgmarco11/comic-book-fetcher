@@ -979,7 +979,7 @@ final class TCS_PayPal_Sandbox_Checkout {
         return true;
     }
 
-    private static function reconcile_suspended_before_cancel(
+    private static function reconcile_before_cancel(
         int $uid,
         string $interval,
         array $record,
@@ -1052,28 +1052,14 @@ final class TCS_PayPal_Sandbox_Checkout {
             $sub = self::owned_subscription($uid, $record);
             $status = $sub['status'] ?? '';
         
-            if ($status === 'ACTIVE') {
-
-                if (!self::sync($id, $uid)) {
-                    wp_die(
-                        'Your paid-through date could not be verified. Cancellation was not submitted. Please try again.',
-                        '',
-                        ['response' => 503, 'back_link' => true]
-                    );
-                }
-
-            } elseif ($status === 'SUSPENDED') {
-
-                self::reconcile_suspended_before_cancel($uid, $interval, $record, $sub);
-
+            if (in_array($status, ['ACTIVE', 'SUSPENDED'], true)) {
+                self::reconcile_before_cancel($uid, $interval, $record, $sub);
             } elseif (!in_array($status, ['CANCELLED', 'EXPIRED'], true)) {
-
                 wp_die(
                     'This subscription cannot be canceled from its current state. Refresh Manage Membership.',
                     '',
                     ['response' => 409, 'back_link' => true]
                 );
-
             }
         
             if (in_array($status, ['ACTIVE', 'SUSPENDED'], true)) {
@@ -1540,6 +1526,123 @@ final class TCS_PayPal_Sandbox_Checkout {
         return $persisted;
     }
 
+    private static function reconcile_completed_sale(array $sale): bool {
+        $id = $sale['billing_agreement_id'] ?? '';
+        $sale_id = $sale['id'] ?? '';
+        $sale_time = strtotime($sale['create_time'] ?? '') ?: 0;
+    
+        if (!is_string($id) || $id === ''
+            || !is_string($sale_id) || $sale_id === ''
+            || $sale_time <= 0
+        ) {
+            return false;
+        }
+    
+        $path = '/v1/billing/subscriptions/' . rawurlencode($id);
+        $sub = self::api($path);
+    
+        [$owner, $ref] = array_pad(
+            explode(':', (string) ($sub['custom_id'] ?? ''), 2),
+            2,
+            ''
+        );
+    
+        if (!ctype_digit($owner) || (int) $owner < 1
+            || !wp_is_uuid($ref, 4)
+            || ($sub['id'] ?? '') !== $id
+        ) {
+            return false;
+        }
+    
+        $uid = (int) $owner;
+        $interval = '';
+        $record = [];
+    
+        foreach (['monthly', 'annual'] as $candidate) {
+            $saved = self::attempt($uid, $candidate);
+    
+            if (($saved['id'] ?? '') === $id
+                && ($saved['ref'] ?? '') === $ref
+                && !empty($saved['plan'])
+                && $saved['plan'] === ($sub['plan_id'] ?? '')
+                && ($saved['state'] ?? '') !== 'superseded'
+            ) {
+                $interval = $candidate;
+                $record = $saved;
+                break;
+            }
+        }
+    
+        if ($interval === '') {
+            return false;
+        }
+    
+        // Search around the sale time, even if the webhook arrived days later.
+        $query = http_build_query([
+            'start_time' => gmdate('Y-m-d\TH:i:s\Z', $sale_time - DAY_IN_SECONDS),
+            'end_time'   => gmdate('Y-m-d\TH:i:s\Z', min(time(), $sale_time + DAY_IN_SECONDS)),
+        ], '', '&', PHP_QUERY_RFC3986);
+    
+        $history = self::api($path . '/transactions?' . $query);
+        $paid = 0;
+    
+        foreach ($history['transactions'] ?? [] as $transaction) {
+            if (($transaction['id'] ?? '') !== $sale_id) {
+                continue;
+            }
+    
+            $gross = $transaction['amount_with_breakdown']['gross_amount'] ?? [];
+    
+            if (($transaction['status'] ?? '') !== 'COMPLETED'
+                || (float) ($gross['value'] ?? 0) <= 0
+                || ($gross['currency_code'] ?? '') !== ($sale['amount']['currency'] ?? '')
+            ) {
+                return false;
+            }
+    
+            $paid = strtotime($transaction['time'] ?? '') ?: 0;
+            break;
+        }
+    
+        if ($paid <= 0) {
+            return false;
+        }
+    
+        $saved_paid = (int) ($record['last_paid_at'] ?? 0);
+        $saved_until = (int) ($record['paid_until'] ?? 0);
+        $info = $sub['billing_info'] ?? [];
+        $latest_paid = strtotime($info['last_payment']['time'] ?? '') ?: 0;
+        $next = strtotime($info['next_billing_time'] ?? '') ?: 0;
+    
+        if ($saved_paid >= $paid && $saved_until > $saved_paid) {
+            // Duplicate or older delivery. Repair the account-wide date if needed.
+            return self::persist_paypal_period(
+                $uid, $interval, $id, $ref, $record['plan'], $saved_paid, $saved_until
+            );
+        }
+    
+        if ($latest_paid === $paid && $next > $paid) {
+            $until = self::paid_period_end($interval, $paid, $next);
+        } elseif ($saved_until > 0
+            && gmdate('Y-m-d', $paid) === gmdate('Y-m-d', $saved_until)
+        ) {
+            // An on-time renewal of an already verified monthly or annual period.
+            // Anchor the new period to the previous boundary, not webhook arrival.
+            $until = self::paid_period_end($interval, $saved_until, PHP_INT_MAX);
+        } else {
+            error_log(sprintf(
+                'TCS PayPal billing review: cannot establish coverage for sale %s on subscription %s.',
+                $sale_id,
+                $id
+            ));
+            return false;
+        }
+    
+        return self::persist_paypal_period(
+            $uid, $interval, $id, $ref, $record['plan'], $paid, $until
+        );
+    }
+
     public static function webhook(WP_REST_Request $request) {
         if (wp_get_environment_type() === 'production' || !self::setting('WEBHOOK_ID')) {
             return new WP_Error('paypal_disabled', 'Sandbox webhook unavailable.', ['status' => 503]);
@@ -1562,9 +1665,14 @@ final class TCS_PayPal_Sandbox_Checkout {
                 return new WP_Error('paypal_signature', 'Invalid signature.', ['status' => 403]);
             }
             if (($event['event_type'] ?? '') === 'PAYMENT.SALE.COMPLETED') {
-                $id = $event['resource']['billing_agreement_id'] ?? '';
-                if ($id && !self::sync($id)) {
-                    return new WP_Error('paypal_pending', 'Payment confirmation pending.', ['status' => 503]);
+                $sale = $event['resource'] ?? null;
+            
+                if (!is_array($sale) || !self::reconcile_completed_sale($sale)) {
+                    return new WP_Error(
+                        'paypal_pending',
+                        'Payment reconciliation pending.',
+                        ['status' => 503]
+                    );
                 }
             }
             return rest_ensure_response(['received' => true]);
