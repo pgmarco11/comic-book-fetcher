@@ -815,6 +815,111 @@ final class TCS_PayPal_Sandbox_Checkout {
         exit;
     }
 
+    private static function has_verified_unpaid_history(array $sub): bool {
+        $created = strtotime($sub['create_time'] ?? '') ?: 0;
+        $now = time();
+    
+        if ($created <= 0 || $created >= $now) {
+            return false;
+        }
+    
+        $path = '/v1/billing/subscriptions/' . rawurlencode($sub['id']) . '/transactions';
+    
+        // Use overlapping boundaries so a transaction at midnight or at a
+        // window boundary cannot fall between two queries.
+        for ($start = $created; $start < $now; $start = $end) {
+            $end = min($start + 30 * DAY_IN_SECONDS, $now);
+            $query = http_build_query([
+                'start_time' => gmdate('Y-m-d\TH:i:s\Z', $start),
+                'end_time'   => gmdate('Y-m-d\TH:i:s\Z', $end),
+            ], '', '&', PHP_QUERY_RFC3986);
+    
+            $page = self::api($path . '?' . $query);
+            $rows = $page['transactions'] ?? null;
+    
+            if (
+                !is_array($rows)
+                || (isset($page['total_items']) && (int) $page['total_items'] !== count($rows))
+                || (isset($page['total_pages']) && (int) $page['total_pages'] > 1)
+            ) {
+                return false;
+            }
+    
+            foreach ($page['links'] ?? [] as $link) {
+                if (strtolower($link['rel'] ?? '') === 'next') {
+                    return false;
+                }
+            }
+    
+            foreach ($rows as $row) {
+                if (!in_array($row['status'] ?? '', ['FAILED', 'DECLINED'], true)) {
+                    return false;
+                }
+            }
+        }
+    
+        return true;
+    }
+
+    private static function reconcile_suspended_before_cancel(
+        int $uid,
+        string $interval,
+        array $record,
+        array $sub
+    ): void {
+        // cancel() obtained $sub through owned_subscription().
+        $id = $record['id'];
+        $info = $sub['billing_info'] ?? [];
+        $payment = $info['last_payment'] ?? null;
+    
+        if ($payment === null) {
+            if (
+                self::has_verified_unpaid_history($sub)
+                && self::persist_paypal_period(
+                    $uid, $interval, $id, $record['ref'], $record['plan'], 0, 0
+                )
+            ) {
+                return;
+            }
+    
+            throw new UnexpectedValueException('Unpaid subscription history could not be verified.');
+        }
+    
+        $paid = strtotime($payment['time'] ?? '') ?: 0;
+    
+        if ($paid <= 0 || (float) ($payment['amount']['value'] ?? 0) <= 0) {
+            throw new UnexpectedValueException('PayPal returned an incomplete payment record.');
+        }
+    
+        $saved_paid = (int) ($record['last_paid_at'] ?? 0);
+        $saved_until = (int) ($record['paid_until'] ?? 0);
+    
+        if ($saved_paid > $paid) {
+            throw new UnexpectedValueException('Local and PayPal payment dates disagree.');
+        }
+    
+        if ($saved_paid === $paid && $saved_until > $paid) {
+            // WordPress already verified this exact payment. The shared save
+            // also repairs an account-wide entitlement that is behind it.
+            $until = $saved_until;
+        } else {
+            // Recover a missed payment using the same coverage rule as sync().
+            $next = strtotime($info['next_billing_time'] ?? '') ?: 0;
+    
+            if ($next <= $paid) {
+                throw new UnexpectedValueException('The paid-through date needs billing review.');
+            }
+    
+            $until = self::paid_period_end($interval, $paid, $next);
+        }
+    
+        if (!self::persist_paypal_period(
+            $uid, $interval, $id, $record['ref'], $record['plan'], $paid, $until
+        )) {
+            throw new UnexpectedValueException('The verified payment could not be matched and saved.');
+        }
+    }
+
     public static function cancel(): void {
         $uid = get_current_user_id();
         $interval = $_POST['interval'] ?? '';
@@ -830,6 +935,7 @@ final class TCS_PayPal_Sandbox_Checkout {
             $status = $sub['status'] ?? '';
         
             if ($status === 'ACTIVE') {
+
                 if (!self::sync($id, $uid)) {
                     wp_die(
                         'Your paid-through date could not be verified. Cancellation was not submitted. Please try again.',
@@ -837,36 +943,19 @@ final class TCS_PayPal_Sandbox_Checkout {
                         ['response' => 503, 'back_link' => true]
                     );
                 }
+
             } elseif ($status === 'SUSPENDED') {
-                // sync() requires ACTIVE. Verify the saved period for the
-                // provider's most recent payment instead.
-                $payment = $sub['billing_info']['last_payment'] ?? [];
-                $paid = strtotime($payment['time'] ?? '') ?: 0;
-        
-                wp_cache_delete($uid, 'user_meta');
-                $current = self::attempt($uid, $interval);
-                $paid_until = (int) ($current['paid_until'] ?? 0);
-                $account_until = (int) get_user_meta($uid, self::UNTIL, true);
-        
-                if (
-                    ($current['id'] ?? '') !== $id
-                    || !$paid
-                    || (int) ($current['last_paid_at'] ?? 0) !== $paid
-                    || $paid_until <= $paid
-                    || ($paid_until > time() && $account_until < $paid_until)
-                ) {
-                    wp_die(
-                        'We need to verify the billing history for this suspended subscription before canceling it. Your account and collection are saved.',
-                        '',
-                        ['response' => 409, 'back_link' => true]
-                    );
-                }
+
+                self::reconcile_suspended_before_cancel($uid, $interval, $record, $sub);
+
             } elseif (!in_array($status, ['CANCELLED', 'EXPIRED'], true)) {
+
                 wp_die(
                     'This subscription cannot be canceled from its current state. Refresh Manage Membership.',
                     '',
                     ['response' => 409, 'back_link' => true]
                 );
+
             }
         
             if (in_array($status, ['ACTIVE', 'SUSPENDED'], true)) {
@@ -885,6 +974,20 @@ final class TCS_PayPal_Sandbox_Checkout {
                     throw new RuntimeException('PayPal has not confirmed cancellation.');
                 }
             }
+        } catch (UnexpectedValueException $error) {
+            error_log(sprintf(
+                'TCS PayPal cancellation review for subscription %s: %s',
+                $id,
+                $error->getMessage()
+            ));
+        
+            wp_die(
+                'We could not verify the payment history for this subscription. '
+                . 'Please contact site support from your registered email and ask for a PayPal billing review. '
+                . 'Your cancellation has not been submitted.',
+                '',
+                ['response' => 409, 'back_link' => true]
+            );
         } catch (Throwable $error) {
             wp_die(
                 'Cancellation could not be confirmed. Check Manage Membership before retrying.',
@@ -1206,6 +1309,20 @@ final class TCS_PayPal_Sandbox_Checkout {
         exit;
     }
 
+    private static function paid_period_end(string $interval, int $paid, int $next): int {
+        $date = new DateTimeImmutable('@' . $paid);
+        $first = $date->modify('first day of this month')
+            ->modify($interval === 'annual' ? '+1 year' : '+1 month');
+    
+        $end = $first->setDate(
+            (int) $first->format('Y'),
+            (int) $first->format('n'),
+            min((int) $date->format('j'), (int) $first->format('t'))
+        );
+    
+        return min($next, $end->getTimestamp());
+    }
+
     private static function sync(string $id, int $expected_uid = 0): bool {
         $sub = self::api('/v1/billing/subscriptions/' . rawurlencode($id));
         [$owner, $ref] = array_pad(explode(':', (string) ($sub['custom_id'] ?? ''), 2), 2, '');
@@ -1232,16 +1349,25 @@ final class TCS_PayPal_Sandbox_Checkout {
             || ($sub['status'] ?? '') !== 'ACTIVE') {
             return false;
         }
-        // Cap coverage at one paid period even if PayPal advances its retry schedule.
-        $date = (new DateTimeImmutable('@' . $paid));
-        $first = $date->modify('first day of this month')->modify($interval === 'annual' ? '+1 year' : '+1 month');
-        $end = $first->setDate((int) $first->format('Y'), (int) $first->format('n'),
-            min((int) $date->format('j'), (int) $first->format('t')));
-        $until = min($next, $end->getTimestamp());
+        $until = self::paid_period_end($interval, $paid, $next);
+
         if ($until <= time()) {
             return false;
         }
-        $plan_id = $sub['plan_id'] ?? '';
+        return self::persist_paypal_period(
+            $uid, $interval, $id, $ref, $sub['plan_id'], $paid, $until
+        );
+    }
+    
+    private static function persist_paypal_period(
+        int $uid,
+        string $interval,
+        string $id,
+        string $ref,
+        string $plan_id,
+        int $paid,
+        int $until
+    ): bool {
         $persisted = false;
         $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
         
@@ -1265,6 +1391,13 @@ final class TCS_PayPal_Sandbox_Checkout {
                     'TCS PayPal billing review: paid subscription %s no longer matches the current %s attempt for user %d.',
                     $id, $interval, $uid
                 ));
+                return;
+            }
+
+            // A verified unpaid history can authorize cancellation only while
+            // the current attempt still has no local payment evidence.
+            if ($paid === 0 && $until === 0) {
+                $persisted = empty($current['last_paid_at']) && empty($current['paid_until']);
                 return;
             }
         
