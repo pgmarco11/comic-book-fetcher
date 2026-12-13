@@ -44,7 +44,17 @@ add_shortcode('tcs_delete_account', static function (): string {
 
         $until = TCS_Subscription_Management::deletion_access_end($uid);
     } catch (Throwable $error) {
-        return '<p role="status">Billing details are temporarily unavailable. Please refresh before deleting your account.</p>';
+        error_log(sprintf(
+            'TCS delete-account billing check failed for user %d: %s',
+            $uid,
+            $error->getMessage()
+        ));
+    
+        return '<section class="tcs-membership-section tcs-account-deletion">
+            <h2>Delete account</h2>
+            <p role="status">We could not verify your billing status.
+            Refresh this page to try again. Your account and collection are saved.</p>
+        </section>';
     }
     ob_start();
     ?>

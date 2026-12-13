@@ -316,13 +316,16 @@ final class TCS_PayPal_Sandbox_Checkout {
         ob_start();
         ?>
         <section class="tcs-checkout-paypal" aria-label="Pending PayPal checkout">
+            <h3>PayPal</h3>
             <p>
                 You can resume your <?php echo esc_html($from); ?> PayPal checkout.
                 <?php if ($can_switch) : ?>
                     You can also switch to the <?php echo esc_html($to); ?> plan.
                 <?php endif; ?>
             </p>
-    
+
+            <div class="tcs-paypal-actions">
+
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                 <input type="hidden" name="action" value="<?php echo esc_attr(self::ACTION); ?>">
                 <input type="hidden" name="billing_interval" value="<?php echo esc_attr($from); ?>">
@@ -347,6 +350,8 @@ final class TCS_PayPal_Sandbox_Checkout {
                     </button>
                 </form>
             <?php endif; ?>
+
+            </div>
 
         </section>
         <?php
@@ -377,6 +382,7 @@ final class TCS_PayPal_Sandbox_Checkout {
     
         ob_start();
         ?>
+        <h3>PayPal</h3>
         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
             <input type="hidden" name="action" value="<?php echo esc_attr($action); ?>">
             <input type="hidden" name="interval" value="<?php echo esc_attr($interval); ?>">
@@ -630,6 +636,22 @@ final class TCS_PayPal_Sandbox_Checkout {
         return $sub;
     }
 
+    private static function can_discard_checkout(array $record, string $status): bool {
+        if (($record['mode'] ?? '') !== 'merchant') {
+            return false;
+        }
+    
+        $state = $record['state'] ?? '';
+    
+        if ($state === 'open') {
+            return in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true);
+        }
+    
+        return $state === 'activation_failed'
+            && ($record['activation_rejected'] ?? false) === true
+            && $status === 'APPROVED';
+    }
+
     public static function management(int $uid): array {
         $result = ['html' => '', 'blocks_upgrade' => false];
         if (!self::eligible($uid)) {
@@ -656,11 +678,7 @@ final class TCS_PayPal_Sandbox_Checkout {
                 continue;
             }
 
-            if (
-                ($record['mode'] ?? '') === 'merchant'
-                && ($record['state'] ?? '') === 'open'
-                && in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true)
-            ) {
+            if (self::can_discard_checkout($record, $status)) {
                 $id = $record['id'];
             
                 ob_start();
@@ -771,21 +789,18 @@ final class TCS_PayPal_Sandbox_Checkout {
     
                 $record = self::attempt($uid, $interval);
     
-                if (
-                    ($record['id'] ?? '') !== $id
-                    || ($record['mode'] ?? '') !== 'merchant'
-                    || !in_array($record['state'] ?? '', ['open', 'superseded'], true)
-                ) {
+                if (($record['id'] ?? '') !== $id || ($record['mode'] ?? '') !== 'merchant') {
                     return;
                 }
-    
+                
                 $subscription = self::owned_subscription($uid, $record);
-    
-                if (!in_array(
-                    $subscription['status'] ?? '',
-                    ['APPROVAL_PENDING', 'APPROVED'],
-                    true
-                )) {
+                $status = $subscription['status'] ?? '';
+                
+                // A repeated discard can finish saving an already-retired checkout.
+                $already_discarded = ($record['state'] ?? '') === 'superseded'
+                    && in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true);
+                
+                if (!$already_discarded && !self::can_discard_checkout($record, $status)) {
                     return;
                 }
     
