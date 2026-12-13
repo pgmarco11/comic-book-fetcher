@@ -7,14 +7,17 @@ final class TCS_PayPal_Sandbox_Checkout {
     private const UNTIL = '_tcs_paypal_sandbox_until';
 
     public static function register(): void {
-        add_filter('the_content', [self::class, 'return_content'], 8);
+        add_filter('pre_render_block', [self::class, 'filter_checkout_block'], 10, 2); 
+        
+        add_shortcode('tcs_checkout_recurring_price', [self::class, 'recurring_price']);
+        add_shortcode('tcs_paypal_checkout', [self::class, 'render']);
+
         add_action('wp_ajax_tcs_paypal_activation_status', [self::class, 'activation_status']);
         add_action('admin_post_tcs_cancel_paypal', [self::class, 'cancel']);
         add_action(
             'admin_post_tcs_discard_paypal_checkout',
             [self::class, 'discard_checkout']
         );
-        add_shortcode('tcs_paypal_checkout', [self::class, 'render']);
         add_action('admin_post_' . self::ACTION, [self::class, 'start']);
         add_action(
             'admin_post_tcs_confirm_paypal_subscription',
@@ -402,8 +405,14 @@ final class TCS_PayPal_Sandbox_Checkout {
 
     public static function render(): string {
         $uid = get_current_user_id();
-        if (!self::eligible($uid) || isset($_GET['checkout_return'])) {
+        if (isset($_GET['checkout_return'])) {
             return '';
+        }
+        
+        if (!self::eligible($uid)) {
+            return ($_GET['tcs_paypal_return'] ?? '') === '1'
+                ? '<p>Please sign in with the account used for checkout.</p>'
+                : '';
         }
         $interval = $_GET['billing_interval'] ?? 'monthly';
         if (!is_string($interval) || !self::plan($interval)
@@ -491,15 +500,98 @@ final class TCS_PayPal_Sandbox_Checkout {
             . '<button class="btn btn-outline-primary w-100" type="submit">Subscribe with PayPal</button></form>';
     }
 
-    public static function return_content(string $content): string {
-        if (is_page('premium-checkout') && in_the_loop() && is_main_query()
-            && ($_GET['tcs_paypal_return'] ?? '') === '1') {
-            if (!self::eligible(get_current_user_id())) {
-                return '<p>Please sign in with the account used for checkout.</p>';
-            }
-            return self::render();
+    public static function filter_checkout_block($pre_render, array $block) {
+        if ($pre_render !== null || !is_page('premium-checkout')) {
+            return $pre_render;
         }
-        return $content;
+    
+        $classes = wp_parse_list($block['attrs']['className'] ?? '');
+        $paypal_return = ($_GET['tcs_paypal_return'] ?? '') === '1';
+        $stripe_return = ($_GET['checkout_return'] ?? '') === '1';
+    
+        if ($paypal_return && (
+            in_array('tcs-checkout-stripe-group', $classes, true)
+            || in_array('tcs-checkout-payment-heading', $classes, true)
+        )) {
+            return '';
+        }
+    
+        if ($stripe_return && in_array('tcs-checkout-paypal-group', $classes, true)) {
+            return '';
+        }
+    
+        return $pre_render;
+    }
+
+    public static function recurring_price(): string {
+        $class = 'm-0 tcs-premium-recurring-price';
+    
+        if (($_GET['tcs_paypal_return'] ?? '') !== '1') {
+            // On ordinary checkout, the existing Stripe JS fills in this element.
+            // A full Stripe return shows its activation panel instead.
+            if (($_GET['checkout_return'] ?? '') === '1') {
+                return '';
+            }
+    
+            return '<p class="' . $class . '">Loading price…</p>';
+        }
+    
+        $uid = get_current_user_id();
+        $interval = $_GET['billing_interval'] ?? 'monthly';
+        $returned_id = $_GET['subscription_id'] ?? '';
+        $unavailable = '<p class="' . $class . '">Price unavailable.</p>';
+    
+        if (!self::eligible($uid)
+            || !in_array($interval, ['monthly', 'annual'], true)
+            || !is_string($returned_id)
+            || $returned_id === ''
+        ) {
+            return $unavailable;
+        }
+    
+        $record = self::attempt($uid, $interval);
+    
+        if (($record['id'] ?? '') !== $returned_id
+            || ($record['state'] ?? '') === 'superseded'
+        ) {
+            return $unavailable;
+        }
+    
+        try {
+            $sub = self::owned_subscription($uid, $record, true);
+        } catch (Throwable $error) {
+            return $unavailable;
+        }
+    
+        $expected_unit = $interval === 'annual' ? 'YEAR' : 'MONTH';
+        $period = $interval === 'annual' ? 'year' : 'month';
+    
+        foreach ($sub['plan']['billing_cycles'] ?? [] as $cycle) {
+            if (($cycle['tenure_type'] ?? '') !== 'REGULAR'
+                || ($cycle['frequency']['interval_unit'] ?? '') !== $expected_unit
+                || (int) ($cycle['frequency']['interval_count'] ?? 1) !== 1
+            ) {
+                continue;
+            }
+    
+            $price = $cycle['pricing_scheme']['fixed_price'] ?? [];
+            $amount = $price['value'] ?? '';
+            $currency = $price['currency_code'] ?? '';
+    
+            if (!is_string($amount) || !is_numeric($amount)
+                || !is_string($currency) || $currency === ''
+            ) {
+                return $unavailable;
+            }
+    
+            $label = sprintf('%s %s / %s', $currency, $amount, $period);
+    
+            return '<p class="' . $class . '"><strong>'
+                . esc_html($label)
+                . '</strong></p>';
+        }
+    
+        return $unavailable;
     }
 
     public static function assert_card_checkout_allowed(int $uid): void {
@@ -626,8 +718,19 @@ final class TCS_PayPal_Sandbox_Checkout {
         return is_array($record) ? $record : [];
     }
 
-    private static function owned_subscription(int $uid, array $record): array {
-        $sub = self::api('/v1/billing/subscriptions/' . rawurlencode($record['id']));
+    private static function owned_subscription(
+        int $uid,
+        array $record,
+        bool $include_plan = false
+    ): array {
+        $path = '/v1/billing/subscriptions/' . rawurlencode($record['id']);
+    
+        if ($include_plan) {
+            $path .= '?fields=plan';
+        }
+    
+        $sub = self::api($path);
+
         if (($sub['id'] ?? '') !== $record['id'] || empty($record['ref']) || empty($record['plan'])
             || ($sub['custom_id'] ?? '') !== $uid . ':' . $record['ref']
             || ($sub['plan_id'] ?? '') !== $record['plan']) {
