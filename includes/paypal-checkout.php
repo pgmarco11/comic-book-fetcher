@@ -12,6 +12,11 @@ final class TCS_PayPal_Sandbox_Checkout {
         add_shortcode('tcs_checkout_recurring_price', [self::class, 'recurring_price']);
         add_shortcode('tcs_paypal_checkout', [self::class, 'render']);
 
+        if (defined('WP_CLI') && WP_CLI && wp_get_environment_type() !== 'production') {
+            WP_CLI::add_command('tcs paypal-pending', [self::class, 'cli_pending_sales']);
+            WP_CLI::add_command('tcs paypal-resolve', [self::class, 'cli_resolve_sale']);
+        }
+
         add_action('wp_ajax_tcs_paypal_activation_status', [self::class, 'activation_status']);
         add_action('admin_post_tcs_cancel_paypal', [self::class, 'cancel']);
         add_action(
@@ -1526,6 +1531,134 @@ final class TCS_PayPal_Sandbox_Checkout {
         return $persisted;
     }
 
+    private static function sale_option(string $sale_id): string {
+        return 'tcs_paypal_sandbox_sale_' . hash('sha256', $sale_id);
+    }
+    
+    private static function save_sale_record(string $key, array $row): void {
+        update_option($key, $row, false);
+    
+        // update_option() can return false for an unchanged value.
+        // Verify the stored value before acknowledging the webhook.
+        if (get_option($key, null) !== $row) {
+            throw new RuntimeException('Could not save the PayPal sale record.');
+        }
+    }
+    
+    private static function record_verified_sale(
+        array $verified,
+        int $provider_until
+    ): bool {
+        return self::process_sale_record(
+            $verified['sale_id'],
+            $verified,
+            $provider_until
+        );
+    }
+    
+    private static function process_sale_record(
+        string $sale_id,
+        ?array $verified,
+        int $until,
+        string $review_note = ''
+    ): bool {
+        $key = self::sale_option($sale_id);
+        $lock = new TCS_Collection_Import_Lock('paypal-sale:' . hash('sha256', $sale_id));
+        $ok = false;
+    
+        $lock->run(static function ($lock) use (
+            $key, $sale_id, $verified, $until, $review_note, &$ok
+        ) {
+            $lock->assert_owned();
+            $row = get_option($key, null);
+    
+            if ($row === null) {
+                if ($verified === null) {
+                    throw new RuntimeException('No verified sale exists for this ID.');
+                }
+    
+                $row = [
+                    'verified'   => $verified,
+                    'state'      => 'pending',
+                    'until'      => 0,
+                    'review_note'=> '',
+                ];
+    
+                self::save_sale_record($key, $row);
+            }
+    
+            if (!is_array($row)
+                || ($row['verified']['sale_id'] ?? '') !== $sale_id
+                || !in_array($row['state'] ?? '', ['pending', 'ready', 'applied'], true)
+            ) {
+                throw new RuntimeException('The saved PayPal sale record is invalid.');
+            }
+    
+            $sale = $row['verified'];
+    
+            if ($verified !== null) {
+                foreach (['subscription_id', 'uid', 'ref', 'plan', 'interval',
+                          'paid_at', 'currency'] as $field) {
+                    if ($sale[$field] !== $verified[$field]) {
+                        throw new RuntimeException('PayPal sale details have changed.');
+                    }
+                }
+    
+                if ($sale['amount'] !== $verified['amount']) {
+                    throw new RuntimeException('PayPal sale amount has changed.');
+                }
+            }
+    
+            if ($row['state'] !== 'pending'
+                && $review_note !== ''
+                && (int) $row['until'] !== $until
+            ) {
+                throw new RuntimeException('This sale already has a different coverage decision.');
+            }
+    
+            if ($row['state'] === 'applied') {
+                $ok = true;
+                return;
+            }
+    
+            if ($row['state'] === 'pending') {
+                if ($until <= 0) {
+                    // The verified sale is durable and visible in the review queue.
+                    $ok = true;
+                    return;
+                }
+    
+                $row['until'] = $until;
+                $row['review_note'] = $review_note;
+                $row['state'] = 'ready';
+                $lock->assert_owned();
+                self::save_sale_record($key, $row);
+            }
+    
+            // A retry uses the exact boundary already saved in "ready".
+            // persist_paypal_period() rechecks the current subscription under
+            // the per-member lock and preserves later verified access.
+            if (!self::persist_paypal_period(
+                (int) $sale['uid'],
+                $sale['interval'],
+                $sale['subscription_id'],
+                $sale['ref'],
+                $sale['plan'],
+                (int) $sale['paid_at'],
+                (int) $row['until']
+            )) {
+                return;
+            }
+    
+            $lock->assert_owned();
+            $row['state'] = 'applied';
+            self::save_sale_record($key, $row);
+            $ok = true;
+        });
+    
+        return $ok;
+    }
+
     private static function reconcile_completed_sale(array $sale): bool {
         $id = $sale['billing_agreement_id'] ?? '';
         $sale_id = $sale['id'] ?? '';
@@ -1608,39 +1741,114 @@ final class TCS_PayPal_Sandbox_Checkout {
             return false;
         }
     
-        $saved_paid = (int) ($record['last_paid_at'] ?? 0);
-        $saved_until = (int) ($record['paid_until'] ?? 0);
         $info = $sub['billing_info'] ?? [];
         $latest_paid = strtotime($info['last_payment']['time'] ?? '') ?: 0;
         $next = strtotime($info['next_billing_time'] ?? '') ?: 0;
-    
-        if ($saved_paid >= $paid && $saved_until > $saved_paid) {
-            // Duplicate or older delivery. Repair the account-wide date if needed.
-            return self::persist_paypal_period(
-                $uid, $interval, $id, $ref, $record['plan'], $saved_paid, $saved_until
-            );
-        }
-    
+        
+        $until = 0;
+        
         if ($latest_paid === $paid && $next > $paid) {
             $until = self::paid_period_end($interval, $paid, $next);
-        } elseif ($saved_until > 0
-            && gmdate('Y-m-d', $paid) === gmdate('Y-m-d', $saved_until)
-        ) {
-            // An on-time renewal of an already verified monthly or annual period.
-            // Anchor the new period to the previous boundary, not webhook arrival.
-            $until = self::paid_period_end($interval, $saved_until, PHP_INT_MAX);
-        } else {
-            error_log(sprintf(
-                'TCS PayPal billing review: cannot establish coverage for sale %s on subscription %s.',
-                $sale_id,
-                $id
-            ));
-            return false;
+        }
+        
+        return self::record_verified_sale([
+            'sale_id'         => $sale_id,
+            'subscription_id' => $id,
+            'uid'             => $uid,
+            'ref'             => $ref,
+            'plan'            => $record['plan'],
+            'interval'        => $interval,
+            'paid_at'         => $paid,
+            'amount'          => (string) $gross['value'],
+            'currency'        => (string) $gross['currency_code'],
+        ], $until);
+    }
+
+    public static function cli_pending_sales(array $args, array $assoc_args): void {
+        global $wpdb;
+    
+        $prefix = $wpdb->esc_like('tcs_paypal_sandbox_sale_') . '%';
+        $keys = $wpdb->get_col($wpdb->prepare(
+            "SELECT option_name FROM {$wpdb->options}
+             WHERE option_name LIKE %s ORDER BY option_name",
+            $prefix
+        ));
+    
+        if ($wpdb->last_error !== '') {
+            WP_CLI::error('Could not read the PayPal sale records.');
         }
     
-        return self::persist_paypal_period(
-            $uid, $interval, $id, $ref, $record['plan'], $paid, $until
+        $items = [];
+    
+        foreach ($keys as $key) {
+            $row = get_option($key);
+    
+            if (!is_array($row) || ($row['state'] ?? '') === 'applied') {
+                continue;
+            }
+    
+            $sale = $row['verified'];
+    
+            $items[] = [
+                'sale'         => $sale['sale_id'],
+                'subscription' => $sale['subscription_id'],
+                'user'         => $sale['uid'],
+                'plan'         => $sale['interval'],
+                'amount'       => $sale['currency'] . ' ' . $sale['amount'],
+                'paid_utc'     => gmdate('Y-m-d H:i:s', $sale['paid_at']),
+                'state'        => $row['state'],
+                'until_utc'    => $row['until'] ? gmdate('Y-m-d\TH:i:s\Z', $row['until']) : '',
+            ];
+        }
+    
+        if (!$items) {
+            WP_CLI::success('No PayPal sales are waiting for review.');
+            return;
+        }
+    
+        \WP_CLI\Utils\format_items('table', $items, array_keys($items[0]));
+    }
+    
+    /**
+     * Apply a verified billing-period end to a recorded sandbox sale.
+     *
+     * ## OPTIONS
+     *
+     * <sale-id>
+     * : PayPal transaction ID from the pending list.
+     *
+     * <until-utc>
+     * : Verified coverage end, in YYYY-MM-DDTHH:MM:SSZ format.
+     *
+     * <note>
+     * : Evidence used to identify the covered period.
+     */
+    public static function cli_resolve_sale(array $args, array $assoc_args): void {
+        [$sale_id, $input, $note] = $args;
+        $note = trim($note);
+    
+        $end = DateTimeImmutable::createFromFormat(
+            '!Y-m-d\TH:i:s\Z',
+            $input,
+            new DateTimeZone('UTC')
         );
+    
+        if (!$end || $end->format('Y-m-d\TH:i:s\Z') !== $input || $note === '') {
+            WP_CLI::error('Supply the exact UTC coverage end and a nonempty review note.');
+        }
+    
+        try {
+            $ok = self::process_sale_record($sale_id, null, $end->getTimestamp(), $note);
+        } catch (Throwable $error) {
+            WP_CLI::error($error->getMessage());
+            return;
+        }
+    
+        if (!$ok) {
+            WP_CLI::error('Coverage could not be saved. The sale remains available for review.');
+        }
+    
+        WP_CLI::success('The verified coverage decision has been applied.');
     }
 
     public static function webhook(WP_REST_Request $request) {
