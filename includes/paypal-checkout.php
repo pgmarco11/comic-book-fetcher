@@ -1713,6 +1713,24 @@ final class TCS_PayPal_Sandbox_Checkout {
             }
     
             $sale = $row['verified'];
+
+            // WP-CLI resolves an existing sale by passing null for $verified.
+            if ($verified === null && $row['state'] === 'pending') {
+                $paid_at = filter_var($sale['paid_at'] ?? null, FILTER_VALIDATE_INT);
+            
+                if ($paid_at === false || $paid_at <= 0) {
+                    throw new RuntimeException(
+                        'The saved PayPal sale has no valid payment timestamp. It remains pending.'
+                    );
+                }
+            
+                if ($until <= $paid_at) {
+                    throw new RuntimeException(sprintf(
+                        'Coverage must end after the verified payment time (%s). The sale remains pending.',
+                        gmdate('Y-m-d\TH:i:s\Z', $paid_at)
+                    ));
+                }
+            }
     
             if ($verified !== null) {
                 foreach (['subscription_id', 'uid', 'ref', 'plan', 'interval',
