@@ -41,6 +41,10 @@
             confirmed = true;
             submit.disabled = true;
         
+            form.closest('.tcs-premium-checkout')
+                ?.querySelector('.tcs-checkout-paypal-group')
+                ?.remove();
+        
             fields.hidden = true;
             submit.hidden = true;
             total.hidden = true;

@@ -816,7 +816,7 @@ final class TCS_PayPal_Sandbox_Checkout {
             $recurring = in_array($status, ['ACTIVE', 'SUSPENDED'], true);
             $result['blocks_upgrade'] = $result['blocks_upgrade'] || $recurring;
             $renewal = $status === 'ACTIVE' ? strtotime($sub['billing_info']['next_billing_time'] ?? '') : false;
-            $until = (int) get_user_meta($uid, self::UNTIL, true);
+            $until = (int) ($record['paid_until'] ?? 0);
             ob_start();
             ?>
             <section class="tcs-membership-record">
