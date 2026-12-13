@@ -105,7 +105,7 @@ add_action('admin_post_tcs_delete_own_account', static function (): void {
                     throw new RuntimeException('Premium renewal must be canceled before account deletion.');
                 }
 
-                TCS_Premium_Checkout_Sessions::stop_billing_for_deletion($uid);
+                TCS_Premium_Checkout_Sessions::stop_billing_for_deletion($uid, $stripe);
                 TCS_PayPal_Sandbox_Checkout::stop_billing_for_deletion($uid);
                 $stripe->assert_owned();
                 $paypal->assert_owned();

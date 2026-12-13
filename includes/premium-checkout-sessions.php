@@ -395,6 +395,12 @@ final class TCS_Premium_Checkout_Sessions {
         );
     }
 
+    private static function is_unsubmitted_checkout(array $saved): bool {
+        return ($saved['session_id'] ?? null) === ''
+            && ($saved['state'] ?? '') === self::STATE_PREPARED
+            && ($saved['submission_history'] ?? null) === [];
+    }
+
     /**
      * Called during PayPal activation while stripe-membership:$uid is held.
      * Returns false if Stripe already has a subscription that can still bill.
@@ -422,13 +428,7 @@ final class TCS_Premium_Checkout_Sessions {
 
         $id = $saved['session_id'] ?? null;
 
-        // In the existing Stripe state machine, "prepared" is saved before
-        // any create request. "submitted" may already have reached Stripe.
-        if (
-            $id === ''
-            && ($saved['state'] ?? '') === self::STATE_PREPARED
-            && empty($saved['submission_history'])
-        ) {
+        if (self::is_unsubmitted_checkout($saved)) {
             self::clear($uid, $stripe_lock);
             return true;
         }
@@ -494,7 +494,11 @@ final class TCS_Premium_Checkout_Sessions {
         );
     }
 
-    public static function stop_billing_for_deletion(int $uid): void {
+    public static function stop_billing_for_deletion(
+        int $uid,
+        TCS_Collection_Import_Lock $stripe_lock
+    ): void {
+        $stripe_lock->assert_owned();
         $saved = get_user_meta($uid, self::META, true);
         $key = '_tcs_stripe_test_subscriptions';
         if (metadata_exists('user', $uid, $key) && !is_array(get_user_meta($uid, $key, true))) {
@@ -502,6 +506,12 @@ final class TCS_Premium_Checkout_Sessions {
         }
         $subscriptions = TCS_Subscription_Management::subscriptions($uid);
         $has_checkout = metadata_exists('user', $uid, self::META);
+        
+        if ($has_checkout && is_array($saved) && self::is_unsubmitted_checkout($saved)) {
+            self::clear($uid, $stripe_lock);
+            $has_checkout = false;
+        }
+        
         if (!$has_checkout && !$subscriptions) {
             return;
         }
