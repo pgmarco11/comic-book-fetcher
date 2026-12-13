@@ -234,6 +234,11 @@ final class TCS_Premium_Checkout {
             return '<p>' . esc_html__('Verify your email address before starting checkout.', 'comic-books-fetcher') . '</p>';
         }
 
+        // PayPal renders its own confirmation and activation panel on return.
+        if (($_GET['tcs_paypal_return'] ?? '') === '1') {
+            return '';
+        }
+
         if (($_GET['checkout_return'] ?? '') === '1') {
             return TCS_Premium_Activation::render();
         }

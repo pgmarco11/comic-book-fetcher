@@ -22,6 +22,7 @@ final class TCS_Premium_Checkout_Sessions {
             ) use ($user_id, $interval, $price_id): array {
 
                 tcs_assert_checkout_account_exists($user_id);
+                TCS_PayPal_Sandbox_Checkout::assert_card_checkout_allowed($user_id);
                 $stripe = TCS_Subscription_Management::client();
 
                 for ($pass = 0; $pass < 3; $pass++) {
@@ -391,6 +392,105 @@ final class TCS_Premium_Checkout_Sessions {
                     409
                 );
             }
+        );
+    }
+
+    /**
+     * Called during PayPal activation while stripe-membership:$uid is held.
+     * Returns false if Stripe already has a subscription that can still bill.
+    */
+    public static function close_card_checkout_for_paypal(
+        int $uid,
+        TCS_Collection_Import_Lock $stripe_lock
+    ): bool {
+        $stripe_lock->assert_owned();
+        wp_cache_delete($uid, 'user_meta');
+
+        if (TCS_Subscription_Management::has_subscription($uid)) {
+            return false;
+        }
+
+        if (!metadata_exists('user', $uid, self::META)) {
+            return true;
+        }
+
+        $saved = get_user_meta($uid, self::META, true);
+
+        if (!is_array($saved)) {
+            throw new RuntimeException('Could not verify the saved card checkout.');
+        }
+
+        $id = $saved['session_id'] ?? null;
+
+        // In the existing Stripe state machine, "prepared" is saved before
+        // any create request. "submitted" may already have reached Stripe.
+        if (
+            $id === ''
+            && ($saved['state'] ?? '') === self::STATE_PREPARED
+            && empty($saved['submission_history'])
+        ) {
+            self::clear($uid, $stripe_lock);
+            return true;
+        }
+
+        if (!is_string($id) || $id === '') {
+            throw new RuntimeException(
+                'An earlier card checkout is unresolved. Reopen card checkout to recover it before activating PayPal.'
+            );
+        }
+
+        $stripe = TCS_Subscription_Management::client();
+        $session = $stripe->checkout->sessions->retrieve($id, []);
+        self::validate($session, $uid);
+
+        if ($session->status === 'open') {
+            $stripe_lock->assert_owned();
+
+            try {
+                $stripe->checkout->sessions->expire($id, []);
+            } catch (\Stripe\Exception\ApiErrorException $error) {
+                // The card payment or expiration may have won the race.
+                // Retrieve the session again to find out.
+            }
+
+            $session = $stripe->checkout->sessions->retrieve($id, []);
+            self::validate($session, $uid);
+        }
+
+        if ($session->status === 'expired') {
+            self::clear($uid, $stripe_lock);
+            return true;
+        }
+
+        if ($session->status === 'complete') {
+            if (!is_string($session->subscription) || $session->subscription === '') {
+                throw new RuntimeException(
+                    'Card checkout completed, but its subscription could not be verified.'
+                );
+            }
+
+            $subscription = $stripe->subscriptions->retrieve($session->subscription, []);
+            self::validate_owner($subscription, $uid);
+
+            if (in_array($subscription->status, ['canceled', 'incomplete_expired'], true)) {
+                self::clear($uid, $stripe_lock);
+                return true;
+            }
+
+            // Record the Stripe result even if its webhook has not arrived yet.
+            $stripe_lock->assert_owned();
+            TCS_Stripe_Membership::sync_subscription(
+                $uid,
+                $subscription->id,
+                $stripe,
+                $stripe_lock
+            );
+
+            return false;
+        }
+
+        throw new RuntimeException(
+            'Could not confirm that card checkout is closed. PayPal activation was not submitted.'
         );
     }
 

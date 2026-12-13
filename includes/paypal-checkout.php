@@ -82,12 +82,17 @@ final class TCS_PayPal_Sandbox_Checkout {
     
         $redirect = '';
     
-        try {
-            $lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
-    
-            $lock->run(static function ($lock) use (
-                $uid, $interval, $id, $operation, $version,
+    try {
+        $stripe_lock = new TCS_Collection_Import_Lock('stripe-membership:' . $uid);
+        $paypal_lock = new TCS_Collection_Import_Lock('paypal-checkout:' . $uid);
+            
+        $stripe_lock->run(static function ($stripe_lock) use (
+                $paypal_lock, $uid, $interval, $id, $operation, $version,
                 $checkout_url, $return_url, &$redirect
+        ) {
+            $paypal_lock->run(static function ($lock) use (
+                    $stripe_lock, $uid, $interval, $id, $operation, $version,
+                    $checkout_url, $return_url, &$redirect
             ) {
                 tcs_assert_checkout_account_exists($uid);
                 wp_cache_delete($uid, 'user_meta');
@@ -124,9 +129,24 @@ final class TCS_PayPal_Sandbox_Checkout {
                         return;
                     }
     
-                    // Persist the in-flight attempt before contacting PayPal.
+                    // This branch is reached only for an explicit activation or retry
+                    // after PayPal reports APPROVED.
+                    $stripe_lock->assert_owned();
+                    $lock->assert_owned();
+
+                    if (!TCS_Premium_Checkout_Sessions::close_card_checkout_for_paypal(
+                        $uid,
+                        $stripe_lock
+                    )) {
+                        $redirect = home_url('/manage-membership/');
+                        return;
+                    }
+
+                    // Both locks must still be ours after the remote Stripe calls.
+                    $stripe_lock->assert_owned();
                     $lock->assert_owned();
                     $record['state'] = 'activating';
+                    
                     $record['activation_version'] = wp_generate_uuid4();
                     unset($record['activation_error'], $record['activation_rejected']);
                     self::save($uid, $key, $record);
@@ -193,18 +213,18 @@ final class TCS_PayPal_Sandbox_Checkout {
     
                 $redirect = $return_url;
             });
-        } catch (Throwable $error) {
+        });
+    } catch (Throwable $error) {
             $redirect = '';
-        }
+    }
     
-        if ($redirect === '') {
-            $message = 'Could not verify the latest PayPal status. '
-                . '<a href="' . esc_url($checkout_url) . '">Return to checkout</a> '
-                . 'to check again.';
+    if ($redirect === '') {
+        $message = 'Could not verify the latest PayPal status. '
+            . '<a href="' . esc_url($checkout_url) . '">Return to checkout</a> '
+            . 'to check again.';
     
-            wp_die($message, 'PayPal checkout', ['response' => 503]);
-        }
-    
+        wp_die($message, 'PayPal checkout', ['response' => 503]);
+    }    
         wp_safe_redirect($redirect, 303);
         exit;
     }
@@ -474,6 +494,66 @@ final class TCS_PayPal_Sandbox_Checkout {
             return self::render();
         }
         return $content;
+    }
+
+    public static function assert_card_checkout_allowed(int $uid): void {
+        wp_cache_delete($uid, 'user_meta');
+    
+        // Preserve paid PayPal time, including after renewal was canceled.
+        if ((int) get_user_meta($uid, self::UNTIL, true) > time()) {
+            throw new RuntimeException(
+                'You already have paid PayPal Premium access. Open Manage Membership.',
+                409
+            );
+        }
+    
+        foreach (['monthly', 'annual'] as $interval) {
+            $key = '_tcs_paypal_sandbox_' . $interval;
+    
+            if (!metadata_exists('user', $uid, $key)) {
+                continue;
+            }
+    
+            $record = self::attempt($uid, $interval);
+    
+            if (empty($record['id'])) {
+                throw new RuntimeException(
+                    'An earlier PayPal checkout must be verified before starting card checkout.',
+                    409
+                );
+            }
+    
+            try {
+                $sub = self::owned_subscription($uid, $record);
+            } catch (Throwable $error) {
+                throw new RuntimeException(
+                    'PayPal billing could not be verified. Please refresh checkout and try again.',
+                    503,
+                    $error
+                );
+            }
+    
+            $status = $sub['status'] ?? '';
+    
+            if (in_array($status, ['CANCELLED', 'EXPIRED'], true)) {
+                continue;
+            }
+    
+            // Merchant-controlled approvals need a separate activation POST.
+            // That POST will have to close this card session first.
+            if (
+                ($record['mode'] ?? '') === 'merchant'
+                && in_array($record['state'] ?? '', ['open', 'superseded'], true)
+                && in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true)
+            ) {
+                continue;
+            }
+    
+            throw new RuntimeException(
+                'Your PayPal subscription or activation must be resolved before paying by card. Open Manage Membership or return to PayPal checkout.',
+                409
+            );
+        }
     }
 
     public static function billing_allows_deletion(int $uid): bool {
