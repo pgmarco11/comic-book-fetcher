@@ -490,8 +490,14 @@ final class TCS_PayPal_Sandbox_Checkout {
                 return self::activation_form($saved_interval, $saved);
             }
             
-            if ($is_merchant && $state === 'open' && $before_activation) {
-                return self::pending_checkout_actions($saved_interval, $saved['id'], true);
+            if ($is_merchant && $state === 'open') {
+                if ($status === 'APPROVED') {
+                    return self::activation_form($saved_interval, $saved);
+                }
+            
+                if ($status === 'APPROVAL_PENDING') {
+                    return self::pending_checkout_actions($saved_interval, $saved['id'], true);
+                }
             }
             
             if (!$is_merchant && $status === 'APPROVAL_PENDING') {
@@ -827,6 +833,58 @@ final class TCS_PayPal_Sandbox_Checkout {
             && $status === 'APPROVED';
     }
 
+    public static function unfinished_checkout_url(): string {
+        $uid = get_current_user_id();
+    
+        if (!self::eligible($uid) || tcs_user_has_premium($uid)) {
+            return '';
+        }
+    
+        foreach (['monthly', 'annual'] as $interval) {
+            $record = self::attempt($uid, $interval);
+            $id = $record['id'] ?? '';
+            $state = $record['state'] ?? '';
+            $merchant = ($record['mode'] ?? '') === 'merchant';
+    
+            if (!is_string($id) || $id === '' || $state === 'superseded') {
+                continue;
+            }
+    
+            if ($merchant && !in_array($state, ['open', 'activating', 'activation_failed'], true)) {
+                continue;
+            }
+    
+            try {
+                $subscription = self::owned_subscription($uid, $record);
+            } catch (Throwable $error) {
+                continue;
+            }
+    
+            $status = $subscription['status'] ?? '';
+            $args = ['billing_interval' => $interval];
+    
+            if ($status === 'APPROVAL_PENDING') {
+                // Regular checkout already offers Resume Monthly or Resume Annual.
+                return add_query_arg($args, home_url('/premium-checkout/'));
+            }
+    
+            $needs_activation = $merchant && $status === 'APPROVED';
+            $needs_status_check = $merchant
+                && $state === 'activating'
+                && $status === 'ACTIVE';
+    
+            if ($needs_activation || $needs_status_check) {
+                // Open the existing confirmation or status-check form for this attempt.
+                $args['tcs_paypal_return'] = '1';
+                $args['subscription_id'] = $id;
+    
+                return add_query_arg($args, home_url('/premium-checkout/'));
+            }
+        }
+    
+        return '';
+    }
+
     public static function management(int $uid): array {
         $result = ['html' => '', 'blocks_upgrade' => false];
         if (!self::eligible($uid)) {
@@ -844,13 +902,47 @@ final class TCS_PayPal_Sandbox_Checkout {
                 $result['blocks_upgrade'] = true;
                 continue;
             }
+
             $status = $sub['status'] ?? '';
+
             if (
                 ($record['mode'] ?? '') === 'merchant'
                 && ($record['state'] ?? '') === 'superseded'
                 && in_array($status, ['APPROVAL_PENDING', 'APPROVED'], true)
             ) {
                 continue;
+            }
+
+            if (($record['mode'] ?? '') === 'merchant') {
+                $state = $record['state'] ?? '';
+                $args = ['billing_interval' => $interval];
+                $label = '';
+            
+                if ($state === 'open' && $status === 'APPROVAL_PENDING') {
+                    // Normal checkout shows the existing Resume Monthly/Annual action.
+                    $label = 'Resume PayPal approval';
+                } elseif ($state === 'open' && $status === 'APPROVED') {
+                    $label = 'Continue PayPal activation';
+                } elseif ($state === 'activating' && in_array($status, ['APPROVED', 'ACTIVE'], true)) {
+                    $label = 'Check PayPal activation';
+                } elseif ($state === 'activation_failed' && $status === 'APPROVED') {
+                    $label = 'Review PayPal activation';
+                }
+            
+                if ($label !== '') {
+                    if ($status !== 'APPROVAL_PENDING') {
+                        $args['tcs_paypal_return'] = '1';
+                        $args['subscription_id'] = $record['id'];
+                    }
+            
+                    $url = add_query_arg($args, home_url('/premium-checkout/'));
+            
+                    $result['html'] .= sprintf(
+                        '<p><a class="btn btn-primary" href="%s">%s</a></p>',
+                        esc_url($url),
+                        esc_html($label)
+                    );
+                }
             }
 
             if (self::can_discard_checkout($record, $status)) {
