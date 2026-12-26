@@ -974,9 +974,9 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 1.25rem;
-    width: min(100%, 80rem);
+    width: min(100%);
     margin: 1rem auto 2rem;
-    padding-inline: .75rem;
+    padding-inline: 0;
 }
 
 .tci .tci-charts > .tci-era-breakdown {
@@ -1022,23 +1022,276 @@
     overflow-wrap: anywhere;
 }
 
-.tci .tci-chart-value svg {
+.tci .tci-chart-value {
+    --value-accent: #0072a5;
+    --value-border: #d8e1e9;
+    --value-positive: #17643b;
+    --value-negative: #a12638;
+}
+
+.tci .tci-value-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: .75rem;
+    margin-block: .25rem 1rem;
+}
+
+.tci .tci-value-stat {
+    min-width: 0;
+    padding: .9rem 1rem;
+    border: 1px solid var(--value-border);
+    border-radius: .55rem;
+    background: #fff;
+}
+
+.tci .tci-value-stat-primary {
+    border-inline-start: 4px solid var(--value-accent);
+}
+
+.tci .tci-value-stat dt {
+    color: var(--muted);
+    font-size: .82rem;
+    font-weight: 700;
+}
+
+.tci .tci-value-amount,
+.tci .tci-value-stat-number {
+    margin-block: .2rem .15rem;
+    font-size: clamp(1.45rem, 2.6vw, 2rem);
+    line-height: 1.2;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.tci .tci-value-amount {
+    font-size: clamp(1.8rem, 3.5vw, 2.65rem);
+    letter-spacing: -.025em;
+}
+
+.tci .tci-value-stat-number span {
+    font-size: .9rem;
+    font-weight: 600;
+    color: var(--muted);
+}
+
+.tci .tci-value-hint {
+    color: var(--muted);
+    font-size: .82rem;
+    line-height: 1.45;
+}
+
+.tci .tci-value-positive {
+    color: var(--value-positive);
+}
+
+.tci .tci-value-negative {
+    color: var(--value-negative);
+}
+
+.tci .tci-value-trend {
+    padding: clamp(.75rem, 2vw, 1.25rem);
+    border: 1px solid var(--value-border);
+    border-radius: .55rem;
+    background: #fff;
+}
+
+.tci .tci-value-trend-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .25rem 1rem;
+    margin-bottom: .5rem;
+}
+
+.tci .tci-value-trend-heading h3 {
+    font: 700 1.05rem/1.4 Lato, system-ui, sans-serif;
+    text-transform: none;
+    letter-spacing: normal;
+}
+
+.tci .tci-value-trend-heading p {
+    color: var(--muted);
+    font-size: .85rem;
+}
+
+.tci .tci-value-plot-scroll,
+.tci .tci-value-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+}
+
+.tci .tci-value-plot {
     display: block;
-    margin-block: .75rem;
-    margin-left: -20px;
+    width: 100%;
+    min-width: 34rem;
+    height: auto;
+    margin: 0;
+    color: var(--muted);
 }
 
-.tci .tci-charts section details table tr td {
-    padding-right: 1.5rem;
+.tci .tci-value-axis {
+    fill: currentColor;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
 }
 
-.tci .tci-chart-value > p:first-of-type strong {
-    font-size: 1.5rem;
+.tci .tci-value-gridline {
+    stroke: #e2e8ef;
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
 }
 
-.tci .tci-chart-value summary:focus-visible {
+.tci .tci-value-area {
+    fill: #dcecf5;
+    opacity: .65;
+}
+
+.tci .tci-value-line {
+    fill: none;
+    stroke: var(--value-accent);
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+}
+
+.tci .tci-value-point {
+    fill: #fff;
+    stroke: var(--value-accent);
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+}
+
+.tci .tci-value-empty {
+    padding: .9rem 1rem;
+    border: 1px solid var(--value-border);
+    border-radius: .55rem;
+    background: #fff;
+    color: var(--muted);
+}
+
+.tci .tci-value-history {
+    margin-top: 1rem;
+    border: 1px solid var(--value-border);
+    border-radius: .55rem;
+    background: #fff;
+}
+
+.tci .tci-value-history summary {
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+    padding: .85rem 1rem;
+    list-style: none;
+    cursor: pointer;
+    font-weight: 700;
+}
+
+.tci .tci-value-history summary::-webkit-details-marker {
+    display: none;
+}
+
+.tci .tci-value-history summary::before {
+    content: '';
+    width: .5rem;
+    height: .5rem;
+    flex: 0 0 auto;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(-45deg);
+}
+
+.tci .tci-value-history[open] summary::before {
+    transform: rotate(45deg);
+}
+
+.tci .tci-value-history-count {
+    margin-inline-start: auto;
+    color: var(--muted);
+    font-size: .8rem;
+    font-weight: 600;
+    text-align: end;
+}
+
+.tci .tci-value-plot-scroll:focus-visible,
+.tci .tci-value-table-scroll:focus-visible,
+.tci .tci-value-history summary:focus-visible {
     outline: 2px solid var(--chart-ink);
-    outline-offset: 3px;
+    outline-offset: 2px;
+}
+
+.tci .tci-value-table {
+    width: 100%;
+    min-width: 33rem;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: .9rem;
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+}
+
+.tci .tci-value-table caption.screen-reader-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.tci .tci-value-table :is(th, td) {
+    padding: .7rem 1rem;
+    border: 0;
+    border-top: 1px solid var(--value-border);
+    text-align: start;
+    vertical-align: middle;
+}
+
+.tci .tci-value-table thead th {
+    background: #edf3f7;
+    color: var(--chart-ink);
+    font-size: .8rem;
+    font-weight: 700;
+}
+
+.tci .tci-value-table tbody th {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.tci .tci-value-table tbody tr:nth-child(even) {
+    background: #f7f9fc;
+}
+
+.tci .tci-value-table .tci-value-numeric {
+    text-align: end;
+    white-space: nowrap;
+}
+
+.tci .tci-value-table td.tci-value-numeric {
+    font-weight: 600;
+}
+
+@media (max-width: 40rem) {
+    .tci .tci-chart-value {
+        padding: .9rem;
+    }
+
+    .tci .tci-value-stat {
+        padding: .75rem .85rem;
+    }
+
+    .tci .tci-value-plot {
+        min-width: 40rem;
+    }
+
+    .tci .tci-value-axis {
+        font-size: 18px;
+    }
 }
 
 .tci .tci-chart-link {

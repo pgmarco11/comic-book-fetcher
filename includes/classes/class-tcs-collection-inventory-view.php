@@ -425,108 +425,166 @@ class TCS_Collection_Inventory_View {
 
     private function collection_value_html(int $user_id): string {
         $value = $this->repository->collection_value($user_id);
-    
+
         if (is_wp_error($value)) {
-            return '<p>Collection value is temporarily unavailable.</p>';
+            return '<p class="tci-value-empty" role="status">Collection value is temporarily unavailable.</p>';
         }
-    
-        $html = '<p><strong>'
-            . esc_html(number_format_i18n($value['cents'] / 100, 2))
-            . '</strong> total from '
-            . esc_html(number_format_i18n($value['priced']))
-            . ' of ' . esc_html(number_format_i18n($value['entries']))
-            . ' collection entries.</p>';
-    
-        $snapshots = $this->repository->collection_value_history(
-                $user_id
-            );
-            
+
+        $snapshots = $this->repository->collection_value_history($user_id);
         $history = [];
         $previous = null;
-            
+
         foreach ($snapshots as $date => $snapshot) {
-            
-            // Hide repeated legacy values without deleting stored data.
-            if (
-                $snapshot['source'] === 'legacy'
-                && $previous === $snapshot['cents']
-            ) {
+            // Preserve stored history while hiding repeated legacy values.
+            if ($snapshot['source'] === 'legacy' && $previous === $snapshot['cents']) {
                 continue;
             }
-            
-                $history[$date] = $snapshot['cents'];
-                $previous = $snapshot['cents'];
-            }
-            
-            if (count($history) < 2) {
-                return $html . '<p>Additional valuation history will appear after qualifying collection or price updates.</p>';
+
+            $history[$date] = (int) $snapshot['cents'];
+            $previous = $snapshot['cents'];
         }
-    
+
+        $money = static fn (int $cents): string => '$' . number_format_i18n($cents / 100, 2);
+        $change_text = static fn (int $cents): string => ($cents > 0 ? '+' : ($cents < 0 ? '−' : ''))
+            . $money(abs($cents));
+        $change_class = static fn (int $cents): string => $cents > 0
+            ? 'tci-value-positive'
+            : ($cents < 0 ? 'tci-value-negative' : '');
         $dates = array_keys($history);
-        $first_date = reset($dates);
-        $last_date = end($dates);
-        $first = strtotime($first_date . ' UTC');
-        $last = strtotime($last_date . ' UTC');
-        $max = max(100, max($history));
-        $points = [];
-        $rows = '';
+        $first_date = $dates[0] ?? '';
+        $last_date = $dates ? end($dates) : '';
+        $has_history = count($history) >= 2;
+        $period_change = $has_history ? $history[$last_date] - $history[$first_date] : 0;
+        $coverage = $value['entries'] > 0
+            ? min(100, max(0, (int) round(100 * $value['priced'] / $value['entries'])))
+            : 0;
+        $current_value = !$value['priced'] && $value['entries'] > 0
+            ? 'Not priced'
+            : $money((int) $value['cents']);
+
+        $html = '<dl class="tci-value-summary">'
+            . '<div class="tci-value-stat tci-value-stat-primary">'
+            . '<dt>Estimated collection value</dt>'
+            . '<dd class="tci-value-amount">' . esc_html($current_value) . '</dd>'
+            . '<dd class="tci-value-hint">Based on saved prices</dd></div>'
+            . '<div class="tci-value-stat"><dt>Pricing coverage</dt>'
+            . '<dd class="tci-value-stat-number">' . esc_html(number_format_i18n($value['priced']))
+            . ' <span>of ' . esc_html(number_format_i18n($value['entries'])) . '</span></dd>'
+            . '<dd class="tci-value-hint">' . esc_html($coverage . '% of entries priced') . '</dd></div>'
+            . '<div class="tci-value-stat"><dt>Change over recorded history</dt>'
+            . '<dd class="tci-value-stat-number ' . esc_attr($change_class($period_change)) . '">'
+            . esc_html($has_history ? $change_text($period_change) : '—') . '</dd>'
+            . '<dd class="tci-value-hint">'
+            . esc_html($has_history ? $first_date . ' – ' . $last_date : 'Awaiting more snapshots')
+            . '</dd></div></dl>';
+
+        if (!$history) {
+            return $html . '<p class="tci-value-empty">Valuation history will appear after qualifying collection or price updates.</p>';
+        }
 
         $source_labels = [
-            'legacy'               => 'Historical snapshot',
-            'collection_import'    => 'Collection import',
-            'pricecharting_update'  => 'Market price update',
-            'item_added'           => 'Comic added',
-            'item_removed'         => 'Comic removed',
-            'inventory_update'     => 'Inventory update',
-            'initial_valuation'    => 'Initial valuation',
+            'legacy'              => 'Historical snapshot',
+            'collection_import'   => 'Collection import',
+            'pricecharting_update' => 'Market price update',
+            'item_added'          => 'Comic added',
+            'item_removed'        => 'Comic removed',
+            'inventory_update'    => 'Inventory update',
+            'initial_valuation'   => 'Initial valuation',
         ];
-        
+        $rows = [];
         $previous_cents = null;
-    
-        foreach ($history as $date => $cents) {
-            $x = 90 + 530 * (strtotime($date . ' UTC') - $first) / ($last - $first);
-            $y = 180 - 160 * $cents / $max;
-            $points[] = sprintf('%.2F,%.2F', $x, $y);
-    
-            $source = $snapshots[$date]['source'];
 
-            $change = $previous_cents === null
-                ? '—'
-                : sprintf(
-                    '%+.2f',
-                    ($cents - $previous_cents) / 100
-                );
-            
-            $rows .= '<tr>'
-                . '<td>' . esc_html($date) . '</td>'
-                . '<td>' . esc_html(number_format_i18n($cents / 100, 2)) . '</td>'
-                . '<td>' . esc_html($change) . '</td>'
-                . '<td>' . esc_html($source_labels[$source] ?? 'Update') . '</td>'
-                . '</tr>';
-            
+        foreach ($history as $date => $cents) {
+            $change = $previous_cents === null ? null : $cents - $previous_cents;
+
+            $rows[] = '<tr><th scope="row"><time datetime="' . esc_attr($date) . '">'
+                . esc_html($date) . '</time></th>'
+                . '<td class="tci-value-numeric">' . esc_html($money($cents)) . '</td>'
+                . '<td class="tci-value-numeric ' . esc_attr($change === null ? '' : $change_class($change)) . '">'
+                . esc_html($change === null ? '—' : $change_text($change)) . '</td>'
+                . '<td>' . esc_html($source_labels[$snapshots[$date]['source']] ?? 'Update') . '</td></tr>';
+
             $previous_cents = $cents;
         }
-    
+
+        if ($has_history) {
+            $first = strtotime($first_date . ' UTC');
+            $last = strtotime($last_date . ' UTC');
+
+            // Use a padded, rounded axis so modest price changes remain visible.
+            // Keep the range non-negative and avoid a zero-height plot for flat history.
+            $minimum = min($history);
+            $maximum = max($history);
+            $padding = max(100, ($maximum - $minimum) * .12, $maximum * .005);
+            $low = max(0, $minimum - $padding);
+            $high = $maximum + $padding;
+            $raw_step = max(1, ($high - $low) / 4);
+            $magnitude = pow(10, floor(log10($raw_step)));
+            $step = $magnitude * 10;
+
+            foreach ([1, 2, 2.5, 5, 10] as $multiple) {
+                if ($raw_step <= $multiple * $magnitude) {
+                    $step = $multiple * $magnitude;
+                    break;
+                }
+            }
+
+            $axis_min = max(0, floor($low / $step) * $step);
+            $axis_max = ceil($high / $step) * $step;
+            $axis_range = max(1, $axis_max - $axis_min);
+            $left = 115;
+            $right = 936;
+            $top = 20;
+            $bottom = 238;
+            $points = [];
+            $markers = [];
+            $grid = '';
+
+            for ($tick = $axis_min; $tick <= $axis_max + $step / 100; $tick += $step) {
+                $y = $bottom - ($bottom - $top) * ($tick - $axis_min) / $axis_range;
+                $grid .= sprintf('<line x1="%d" y1="%.2F" x2="%d" y2="%.2F" class="tci-value-gridline"/>',
+                    $left, $y, $right, $y);
+                $grid .= sprintf('<text x="%d" y="%.2F" text-anchor="end" dominant-baseline="middle">%s</text>',
+                    $left - 12, $y, esc_html($money((int) round($tick))));
+            }
+
+            foreach ($history as $date => $cents) {
+                $x = $left + ($right - $left) * (strtotime($date . ' UTC') - $first) / max(1, $last - $first);
+                $y = $bottom - ($bottom - $top) * ($cents - $axis_min) / $axis_range;
+                $points[] = sprintf('%.2F,%.2F', $x, $y);
+
+                if (count($history) <= 60 || $date === $first_date || $date === $last_date) {
+                    $markers[] = sprintf('<circle cx="%.2F" cy="%.2F" r="3.5" class="tci-value-point"/>', $x, $y);
+                }
+            }
+
+            $area = $left . ',' . $bottom . ' ' . implode(' ', $points) . ' ' . $right . ',' . $bottom;
+            $html .= '<div class="tci-value-trend">'
+                . '<div class="tci-value-trend-heading"><h3>Value over time</h3>'
+                . '<p>Recorded valuations · USD</p></div>'
+                . '<div class="tci-value-plot-scroll" role="region" aria-label="Collection value chart" tabindex="0">'
+                . '<svg class="tci-value-plot" viewBox="0 0 960 280" aria-hidden="true" focusable="false">'
+                . '<g class="tci-value-axis">' . $grid
+                . '<text x="' . $left . '" y="267">' . esc_html($first_date) . '</text>'
+                . '<text x="' . $right . '" y="267" text-anchor="end">' . esc_html($last_date) . '</text></g>'
+                . '<polygon class="tci-value-area" points="' . esc_attr($area) . '"/>'
+                . '<polyline class="tci-value-line" points="' . esc_attr(implode(' ', $points)) . '"/>'
+                . implode('', $markers) . '</svg></div>'
+                . '<p class="tci-value-hint">Vertical scale follows the recorded range, rather than always starting at zero.</p></div>';
+        } else {
+            $html .= '<p class="tci-value-empty">Additional valuation history will appear after qualifying collection or price updates.</p>';
+        }
+
         return $html
-            . '<p>Historical values reflect collection changes and price updates.</p>'
-            . '<svg viewBox="0 0 640 210" width="100%" style="max-width: 800px" aria-hidden="true">'
-            . '<path d="M90 20 V180 H620" fill="none" stroke="#555"/>'
-            . '<g fill="currentColor" font-size="12">'
-            . '<text x="82" y="24" text-anchor="end">'
-            . esc_html(number_format_i18n($max / 100, 2)) . '</text>'
-            . '<text x="82" y="184" text-anchor="end">0</text>'
-            . '<text x="90" y="199">' . esc_html($first_date) . '</text>'
-            . '<text x="620" y="199" text-anchor="end">' . esc_html($last_date) . '</text></g>'
-            . '<polyline fill="none" stroke="#0072B2" stroke-width="3" points="'
-            . esc_attr(implode(' ', $points)) . '"/></svg>'
-            . '<details><summary>View dates and values</summary><table>'
-            . '<thead><tr>'
-            . '<th scope="col">Date</th>'
-            . '<th scope="col">Saved value</th>'
-            . '<th scope="col">Change</th>'
-            . '<th scope="col">Event</th>'
-            . '</tr></thead>'
-            . '<tbody>' . $rows . '</tbody></table></details>';
+            . '<details class="tci-value-history"><summary><span>Valuation history</span>'
+            . '<span class="tci-value-history-count">'
+            . esc_html(sprintf(_n('%s snapshot', '%s snapshots', count($history), 'comic-books-fetcher'), number_format_i18n(count($history))))
+            . '</span></summary>'
+            . '<div class="tci-value-table-scroll" role="region" aria-label="Recorded valuations" tabindex="0">'
+            . '<table class="tci-value-table"><caption class="screen-reader-text">Recorded collection valuations, newest first, with change from the preceding snapshot.</caption>'
+            . '<thead><tr><th scope="col">Date</th><th scope="col" class="tci-value-numeric">Saved value</th>'
+            . '<th scope="col" class="tci-value-numeric">Change</th><th scope="col">Event</th></tr></thead>'
+            . '<tbody>' . implode('', array_reverse($rows)) . '</tbody></table></div></details>';
     }
 
     public function collection_usage_html(int $user_id): string {
