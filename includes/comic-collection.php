@@ -942,6 +942,7 @@ function handle_add_comic_to_collection() {
 
                 return [
                     'post_id' => (int) $post_id,
+                    'newly_published' => $needs_publish,
                     'message' => $needs_publish
                         ? 'Comic added to your collection.'
                         : 'Collection metadata refreshed.',
@@ -980,6 +981,14 @@ function handle_add_comic_to_collection() {
             'message' => $result->get_error_message(),
         ], $status);
         return;
+    }
+
+    if (!empty($result['newly_published'])) {
+        do_action(
+            'tcs_collection_value_changed',
+            $user_id,
+            'item_added'
+        );
     }
 
     wp_send_json_success($result);
@@ -1174,6 +1183,12 @@ add_action(
          */
         tcs_cleanup_orphaned_collection_terms(
             $terms_to_check
+        );
+
+        do_action(
+            'tcs_collection_value_changed',
+            $user_id,
+            'item_removed'
         );
 
         wp_send_json_success();

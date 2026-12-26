@@ -194,6 +194,16 @@ class TCS_Collection_Inventory_Controller {
             if ((string) get_post_meta($id, $key, true) !== $value) wp_send_json_error('Some changes could not be saved. Refresh before retrying.', 500);
         }
         clean_post_cache($id);
+        if (
+            (int) $current['qty'] !== (int) $qty
+            || (string) $current['price'] !== $price
+        ) {
+            do_action(
+                'tcs_collection_value_changed',
+                get_current_user_id(),
+                'inventory_update'
+            );
+        }
         wp_send_json_success(['record' => $this->repository->record($id)]);
     }
 
@@ -376,6 +386,14 @@ class TCS_Collection_Inventory_Controller {
                 $completed[] = $id;
 
                 unset($ok);
+            }
+
+            if ($operation === 'delete' && $completed) {
+                do_action(
+                    'tcs_collection_value_changed',
+                    get_current_user_id(),
+                    'item_removed'
+                );
             }
 
             wp_send_json_success(

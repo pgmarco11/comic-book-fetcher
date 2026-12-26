@@ -426,8 +426,8 @@ class TCS_Collection_Inventory_View {
     private function collection_value_html(int $user_id): string {
         $value = $this->repository->collection_value($user_id);
     
-        if (!$value['priced']) {
-            return '';
+        if (is_wp_error($value)) {
+            return '<p>Collection value is temporarily unavailable.</p>';
         }
     
         $html = '<p><strong>'
@@ -437,14 +437,29 @@ class TCS_Collection_Inventory_View {
             . ' of ' . esc_html(number_format_i18n($value['entries']))
             . ' collection entries.</p>';
     
-        $history = $this->repository->collection_value_history($user_id, $value['cents']);
-    
-        if ($history === null) {
-            return $html . '<p>Today’s snapshot could not be saved. Reload Charts to retry.</p>';
-        }
-    
-        if (count($history) < 2) {
-            return $html . '<p>First snapshot saved. Open Charts on another day to see the line chart.</p>';
+        $snapshots = $this->repository->collection_value_history(
+                $user_id
+            );
+            
+        $history = [];
+        $previous = null;
+            
+        foreach ($snapshots as $date => $snapshot) {
+            
+            // Hide repeated legacy values without deleting stored data.
+            if (
+                $snapshot['source'] === 'legacy'
+                && $previous === $snapshot['cents']
+            ) {
+                continue;
+            }
+            
+                $history[$date] = $snapshot['cents'];
+                $previous = $snapshot['cents'];
+            }
+            
+            if (count($history) < 2) {
+                return $html . '<p>Additional valuation history will appear after qualifying collection or price updates.</p>';
         }
     
         $dates = array_keys($history);
@@ -455,18 +470,45 @@ class TCS_Collection_Inventory_View {
         $max = max(100, max($history));
         $points = [];
         $rows = '';
+
+        $source_labels = [
+            'legacy'               => 'Historical snapshot',
+            'collection_import'    => 'Collection import',
+            'pricecharting_update'  => 'Market price update',
+            'item_added'           => 'Comic added',
+            'item_removed'         => 'Comic removed',
+            'inventory_update'     => 'Inventory update',
+            'initial_valuation'    => 'Initial valuation',
+        ];
+        
+        $previous_cents = null;
     
         foreach ($history as $date => $cents) {
             $x = 90 + 530 * (strtotime($date . ' UTC') - $first) / ($last - $first);
             $y = 180 - 160 * $cents / $max;
             $points[] = sprintf('%.2F,%.2F', $x, $y);
     
-            $rows .= '<tr><td>' . esc_html($date) . '</td><td>'
-                . esc_html(number_format_i18n($cents / 100, 2)) . '</td></tr>';
+            $source = $snapshots[$date]['source'];
+
+            $change = $previous_cents === null
+                ? '—'
+                : sprintf(
+                    '%+.2f',
+                    ($cents - $previous_cents) / 100
+                );
+            
+            $rows .= '<tr>'
+                . '<td>' . esc_html($date) . '</td>'
+                . '<td>' . esc_html(number_format_i18n($cents / 100, 2)) . '</td>'
+                . '<td>' . esc_html($change) . '</td>'
+                . '<td>' . esc_html($source_labels[$source] ?? 'Update') . '</td>'
+                . '</tr>';
+            
+            $previous_cents = $cents;
         }
     
         return $html
-            . '<p>Snapshots are saved on days you open Charts.</p>'
+            . '<p>Historical values reflect collection changes and price updates.</p>'
             . '<svg viewBox="0 0 640 210" width="100%" style="max-width: 800px" aria-hidden="true">'
             . '<path d="M90 20 V180 H620" fill="none" stroke="#555"/>'
             . '<g fill="currentColor" font-size="12">'
@@ -478,7 +520,12 @@ class TCS_Collection_Inventory_View {
             . '<polyline fill="none" stroke="#0072B2" stroke-width="3" points="'
             . esc_attr(implode(' ', $points)) . '"/></svg>'
             . '<details><summary>View dates and values</summary><table>'
-            . '<thead><tr><th scope="col">Date</th><th scope="col">Saved value</th></tr></thead>'
+            . '<thead><tr>'
+            . '<th scope="col">Date</th>'
+            . '<th scope="col">Saved value</th>'
+            . '<th scope="col">Change</th>'
+            . '<th scope="col">Event</th>'
+            . '</tr></thead>'
             . '<tbody>' . $rows . '</tbody></table></details>';
     }
 

@@ -24,6 +24,7 @@ function tcs_get_membership_plan(int $user_id): string {
     }
 
     $paid_until = (int) get_user_meta($user_id, '_tcs_paypal_sandbox_until', true);
+
     return wp_get_environment_type() !== 'production' && $paid_until > time()
         ? 'premium'
         : 'free';

@@ -540,8 +540,31 @@ class TCS_Collection_Inventory_Repository {
         return $counts;
     }
     
-    public function collection_value(int $user_id): array {
-        $ids = $this->chart_entry_ids($user_id);
+    public function collection_value(int $user_id): array|WP_Error {
+
+        global $wpdb;
+    
+        $ids = $wpdb->get_col(
+            $wpdb->prepare(
+                "SELECT ID
+                 FROM {$wpdb->posts}
+                 WHERE post_type = 'collection'
+                   AND post_status = 'publish'
+                   AND post_author = %d",
+                $user_id
+            )
+        );
+    
+        if ($wpdb->last_error !== '') {
+            return new WP_Error(
+                'tcs_collection_value_error',
+                'Collection valuation could not be calculated.'
+            );
+        }
+    
+        $ids = array_map('absint', $ids);
+    
+        update_meta_cache('post', $ids);
         $total = 0;
         $priced = 0;
     
@@ -567,37 +590,105 @@ class TCS_Collection_Inventory_Repository {
         ];
     }
 
-    public function collection_value_history(int $user_id, int $cents): ?array {
+    public function collection_value_history(int $user_id): array {
+
         if ($user_id <= 0) {
-            return null;
+            return [];
         }
     
         $prefix = '_tcs_value_' . get_current_blog_id() . '_';
         $today = current_time('Y-m-d');
-    
-        update_user_meta($user_id, $prefix . $today, $cents);
-    
         $history = [];
     
         foreach (get_user_meta($user_id) as $key => $values) {
+    
             if (strpos($key, $prefix) !== 0) {
                 continue;
             }
     
             $date = substr($key, strlen($prefix));
     
-            if (preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) && $date <= $today) {
-                $history[$date] = (int) $values[0];
+            if (
+                !preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
+                || $date > $today
+            ) {
+                continue;
             }
-        }
     
-        if (($history[$today] ?? null) !== $cents) {
-            return null;
+            $record = maybe_unserialize($values[0] ?? '');
+    
+            // Maintain compatibility with existing snapshots.
+            if (is_numeric($record)) {
+                $record = [
+                    'cents'  => (int) $record,
+                    'source' => 'legacy',
+                ];
+            }
+    
+            if (
+                !is_array($record)
+                || !isset($record['cents'])
+                || !is_numeric($record['cents'])
+            ) {
+                continue;
+            }
+    
+            $history[$date] = [
+                'cents'  => (int) $record['cents'],
+                'source' => $record['source'] ?? 'legacy',
+            ];
         }
     
         ksort($history);
     
-        return array_slice($history, -90, null, true);
+        return $history;
+    }
+    
+    public function record_collection_value(
+        int $user_id,
+        string $source
+    ): bool {
+    
+        $allowed_sources = [
+            'collection_import',
+            'pricecharting_update',
+            'item_added',
+            'item_removed',
+            'inventory_update',
+            'initial_valuation',
+        ];
+    
+        if (
+            $user_id <= 0
+            || !in_array($source, $allowed_sources, true)
+        ) {
+            return false;
+        }
+    
+        $value = $this->collection_value($user_id);
+    
+        if (is_wp_error($value)) {
+            return false;
+        }
+    
+        // Do not confuse unknown prices with a zero-dollar value.
+        if (!$value['priced'] && $value['entries'] > 0) {
+            return true;
+        }
+    
+        $key = '_tcs_value_'
+            . get_current_blog_id()
+            . '_'
+            . current_time('Y-m-d');
+    
+        $record = [
+            'cents'  => $value['cents'],
+            'source' => $source,
+        ];
+    
+        update_user_meta($user_id, $key, $record);
+    
+        return get_user_meta($user_id, $key, true) === $record;
     }
 
     public function genre_assignment_counts(int $user_id): array {

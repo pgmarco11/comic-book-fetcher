@@ -348,11 +348,49 @@ class TCS_Collection_Transfer_Service {
                     $this->record_finalizer
                 );
     
-                return $runner->run(
+                $before = $this->store->read_progress($token);
+
+                $progress = $runner->run(
                     $token,
                     $limit,
                     $lock
                 );
+                
+                if (
+                    ($before['state'] ?? '') !== 'complete'
+                    && ($progress['state'] ?? '') === 'complete'
+                ) {
+                    $owners = [];
+                
+                    foreach ($progress['results'] ?? [] as $result) {
+                
+                        if (($result['status'] ?? '') !== 'created') {
+                            continue;
+                        }
+                
+                        $post = get_post(
+                            absint($result['post_id'] ?? 0)
+                        );
+                
+                        if (
+                            $post
+                            && $post->post_type === 'collection'
+                            && $post->post_status === 'publish'
+                        ) {
+                            $owners[(int) $post->post_author] = true;
+                        }
+                    }
+                
+                    foreach (array_keys($owners) as $owner_id) {
+                        do_action(
+                            'tcs_collection_value_changed',
+                            (int) $owner_id,
+                            'collection_import'
+                        );
+                    }
+                }
+                
+                return $progress;
             }
         );
     }

@@ -15,6 +15,29 @@ function tcs_inventory_repository(): TCS_Collection_Inventory_Repository {
     return $instance;
 }
 
+function tcs_record_collection_value(
+    int $user_id,
+    string $source
+): void {
+
+    if (!tcs_inventory_repository()->record_collection_value(
+        $user_id,
+        $source
+    )) {
+        error_log(
+            'TCS collection valuation snapshot failed for user '
+            . $user_id
+        );
+    }
+}
+
+add_action(
+    'tcs_collection_value_changed',
+    'tcs_record_collection_value',
+    10,
+    2
+);
+
 function tcs_inventory_view(): TCS_Collection_Inventory_View {
     static $instance;
     if (!$instance) {
