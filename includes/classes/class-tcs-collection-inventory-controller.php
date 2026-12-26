@@ -354,7 +354,7 @@ class TCS_Collection_Inventory_Controller {
                             true
                         );
 
-                        $ok = $deleted !== false;
+                        $ok = $deleted instanceof WP_Post;
 
                         if ($ok) {
 
@@ -370,17 +370,7 @@ class TCS_Collection_Inventory_Controller {
                 }
 
                 if (!$ok) {
-
-                    wp_send_json_error(
-                        [
-                            'message' =>
-                                'The operation stopped before all entries were updated. Refresh to see the result.',
-
-                            'completed' => $completed,
-                            'operation' => $operation,
-                        ],
-                        500
-                    );
+                    break;
                 }
 
                 $completed[] = $id;
@@ -393,6 +383,19 @@ class TCS_Collection_Inventory_Controller {
                     'tcs_collection_value_changed',
                     get_current_user_id(),
                     'item_removed'
+                );
+            }
+
+            if (count($completed) !== count($ids)) {
+                wp_send_json_error(
+                    [
+                        'message' =>
+                            'The operation stopped before all entries were updated. Refresh to see the result.',
+
+                        'completed' => $completed,
+                        'operation' => $operation,
+                    ],
+                    500
                 );
             }
 
