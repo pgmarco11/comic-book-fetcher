@@ -160,51 +160,161 @@ class TCS_Collection_Inventory_Controller {
     }
 
     public function save_item() {
+
         $this->authorize();
+    
         $input = wp_unslash($_POST);
         $id = absint(tcs_inventory_text($input['post_id'] ?? 0));
+    
         $this->owned_post($id);
-        $current = $this->repository->record($id);
-        if (!hash_equals($current['version'], tcs_inventory_text($input['version'] ?? ''))) {
-            wp_send_json_error('This entry changed elsewhere. Close the editor, refresh the collection, and try again.', 409);
-        }
+    
         $qty = tcs_inventory_text($input['qty'] ?? '');
         $price = tcs_inventory_text($input['price'] ?? '');
-        if (!ctype_digit($qty) || (int) $qty < 1 || (int) $qty > 9999) wp_send_json_error('Quantity must be a whole number from 1 to 9,999.', 422);
-        if ($price !== '' && !preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $price)) wp_send_json_error('Price must be a non-negative amount with up to two decimal places, or blank.', 422);
         $condition = tcs_inventory_text($input['condition'] ?? '');
         $location = tcs_inventory_text($input['storage_location'] ?? '');
-        $notes = isset($input['notes']) && is_scalar($input['notes']) ? sanitize_textarea_field((string) $input['notes']) : '';
-        if (strlen($condition) > 120 || strlen($location) > 120 || strlen($notes) > 10000) wp_send_json_error('One of the fields is too long.', 422);
-        $condition_options = tcs_inventory_condition_options();
-
-        if (
-            !array_key_exists($condition, $condition_options) &&
-            $condition !== (string) ($current['condition'] ?? '')
-        ) {
+    
+        $notes = isset($input['notes']) && is_scalar($input['notes'])
+            ? sanitize_textarea_field((string) $input['notes'])
+            : '';
+    
+        if (!ctype_digit($qty) || (int) $qty < 1 || (int) $qty > 9999) {
             wp_send_json_error(
-                'Choose a condition or grade from the dropdown.',
+                'Quantity must be a whole number from 1 to 9,999.',
                 422
             );
         }
-
-        $fields = ['qty' => (string) (int) $qty, 'price' => $price, 'condition' => $condition, 'notes' => $notes, 'storage_location' => $location];
-        foreach ($fields as $key => $value) update_post_meta($id, $key, wp_slash($value));
-        foreach ($fields as $key => $value) {
-            if ((string) get_post_meta($id, $key, true) !== $value) wp_send_json_error('Some changes could not be saved. Refresh before retrying.', 500);
-        }
-        clean_post_cache($id);
+    
         if (
-            (int) $current['qty'] !== (int) $qty
-            || (string) $current['price'] !== $price
+            $price !== ''
+            && !preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $price)
         ) {
+            wp_send_json_error(
+                'Price must be a non-negative amount with up to two decimal places, or blank.',
+                422
+            );
+        }
+    
+        if (
+            strlen($condition) > 120
+            || strlen($location) > 120
+            || strlen($notes) > 10000
+        ) {
+            wp_send_json_error('One of the fields is too long.', 422);
+        }
+    
+        $result = tci_with_inventory_lock(
+            $id,
+            function () use (
+                $id,
+                $input,
+                $qty,
+                $price,
+                $condition,
+                $location,
+                $notes
+            ) {
+    
+                clean_post_cache($id);
+    
+                $post = get_post($id);
+                $owner = get_current_user_id();
+    
+                if (
+                    !$post
+                    || $post->post_type !== 'collection'
+                    || $post->post_status !== 'publish'
+                    || (int) $post->post_author !== $owner
+                    || !TCS_Collection_Access::permits($owner, $id)
+                ) {
+                    return new WP_Error(
+                        'inventory_unavailable',
+                        'This collection entry is unavailable.',
+                        403
+                    );
+                }
+    
+                $current = $this->repository->record($id);
+    
+                if (!hash_equals(
+                    $current['version'],
+                    tcs_inventory_text($input['version'] ?? '')
+                )) {
+                    return new WP_Error(
+                        'stale_inventory',
+                        'This entry changed elsewhere. Close the editor, refresh the collection, and try again.',
+                        409
+                    );
+                }
+    
+                $condition_options = tcs_inventory_condition_options();
+    
+                if (
+                    !array_key_exists($condition, $condition_options)
+                    && $condition !== (string) ($current['condition'] ?? '')
+                ) {
+                    return new WP_Error(
+                        'invalid_condition',
+                        'Choose a condition or grade from the dropdown.',
+                        422
+                    );
+                }
+    
+                $fields = [
+                    'qty'              => (string) (int) $qty,
+                    'price'            => $price,
+                    'condition'        => $condition,
+                    'notes'            => $notes,
+                    'storage_location' => $location,
+                ];
+    
+                foreach ($fields as $key => $value) {
+                    update_post_meta($id, $key, wp_slash($value));
+                }
+    
+                foreach ($fields as $key => $value) {
+                    if ((string) get_post_meta($id, $key, true) !== $value) {
+                        return new WP_Error(
+                            'inventory_save_failed',
+                            'Some changes could not be saved. Refresh before retrying.',
+                            500
+                        );
+                    }
+                }
+    
+                clean_post_cache($id);
+    
+                return [
+                    'record' => $this->repository->record($id),
+                    'value_changed' =>
+                        (int) $current['qty'] !== (int) $qty
+                        || (string) $current['price'] !== $price,
+                ];
+            }
+        );
+    
+        if (is_wp_error($result)) {
+    
+            $status = $result->get_error_code() === 'inventory_locked'
+                ? 409
+                : (int) ($result->get_error_data() ?: 500);
+    
+            wp_send_json_error(
+                $result->get_error_message(),
+                $status
+            );
+        }
+    
+        if ($result['value_changed']) {
             do_action(
                 'tcs_collection_value_changed',
                 get_current_user_id(),
                 'inventory_update'
             );
         }
-        wp_send_json_success(['record' => $this->repository->record($id)]);
+    
+        wp_send_json_success([
+            'record' => $result['record'],
+        ]);
     }
 
     public function bulk_action() {
@@ -287,95 +397,101 @@ class TCS_Collection_Inventory_Controller {
 
             $completed = [];
 
+            $failure = null;
+            $user_id = get_current_user_id();
+            
             foreach ($ids as $id) {
-
-                if ($operation === 'location') {
-
-                    update_post_meta(
-                        $id,
-                        'storage_location',
-                        wp_slash($location)
-                    );
-
-                    $ok =
-                        get_post_meta(
-                            $id,
-                            'storage_location',
-                            true
-                        ) === $location;
-
-                    if ($ok) {
+            
+                $result = tci_with_inventory_lock(
+                    $id,
+                    function () use ($id, $operation, $location, $user_id) {
+            
                         clean_post_cache($id);
-                    }
-
-                } else {
-
-                    /*
-                     * Capture publisher + genres BEFORE permanently
-                     * deleting the collection post.
-                     */
-                    $terms_to_check = [
-                        'publisher'   => [],
-                        'comic_genre' => [],
-                    ];
-
-                    foreach (
-                        array_keys($terms_to_check)
-                        as $taxonomy
-                    ) {
-
-                        $term_ids = wp_get_object_terms(
-                            $id,
-                            $taxonomy,
-                            [
-                                'fields' => 'ids',
-                            ]
-                        );
-
-                        if (is_wp_error($term_ids)) {
-                            $ok = false;
-                            break;
+                        TCS_Collection_Access::reset();
+            
+                        $post = get_post($id);
+            
+                        if (
+                            !$post ||
+                            $post->post_type !== 'collection' ||
+                            $post->post_status !== 'publish' ||
+                            (int) $post->post_author !== $user_id ||
+                            !TCS_Collection_Access::permits($user_id, $id)
+                        ) {
+                            return new WP_Error(
+                                'inventory_unavailable',
+                                'This collection entry is unavailable.'
+                            );
                         }
-
-                        $terms_to_check[$taxonomy] =
-                            array_map(
+            
+                        if ($operation === 'location') {
+            
+                            update_post_meta(
+                                $id,
+                                'storage_location',
+                                wp_slash($location)
+                            );
+            
+                            $ok = get_post_meta(
+                                $id,
+                                'storage_location',
+                                true
+                            ) === $location;
+            
+                            if ($ok) {
+                                clean_post_cache($id);
+                            }
+            
+                            return $ok;
+                        }
+            
+                        $terms_to_check = [
+                            'publisher'   => [],
+                            'comic_genre' => [],
+                        ];
+            
+                        foreach (array_keys($terms_to_check) as $taxonomy) {
+            
+                            $term_ids = wp_get_object_terms(
+                                $id,
+                                $taxonomy,
+                                ['fields' => 'ids']
+                            );
+            
+                            if (is_wp_error($term_ids)) {
+                                return $term_ids;
+                            }
+            
+                            $terms_to_check[$taxonomy] = array_map(
                                 'absint',
                                 $term_ids
                             );
-                    }
-
-                    if (!isset($ok) || $ok !== false) {
-
-                        /*
-                         * true = bypass Trash and permanently delete.
-                         */
-                        $deleted = wp_delete_post(
-                            $id,
-                            true
-                        );
-
-                        $ok = $deleted instanceof WP_Post;
-
-                        if ($ok) {
-
-                            /*
-                             * Post relationships are now gone and
-                             * taxonomy counts have been updated.
-                             */
-                            $this->repository->cleanup_orphaned_terms(
-                                $terms_to_check
-                            );
                         }
+            
+                        $deleted = wp_delete_post($id, true);
+            
+                        if (!$deleted instanceof WP_Post) {
+                            return false;
+                        }
+            
+                        $this->repository->cleanup_orphaned_terms(
+                            $terms_to_check
+                        );
+            
+                        return true;
                     }
-                }
-
-                if (!$ok) {
+                );
+            
+                if (is_wp_error($result)) {
+                    $failure = $result;
                     break;
                 }
-
+            
+                if ($result !== true) {
+                    break;
+                }
+            
                 $completed[] = $id;
-
-                unset($ok);
             }
 
             if ($operation === 'delete' && $completed) {
@@ -387,15 +503,19 @@ class TCS_Collection_Inventory_Controller {
             }
 
             if (count($completed) !== count($ids)) {
+
                 wp_send_json_error(
                     [
-                        'message' =>
-                            'The operation stopped before all entries were updated. Refresh to see the result.',
+                        'message' => $failure
+                            ? $failure->get_error_message()
+                            : 'The operation stopped before all entries were updated. Refresh to see the result.',
 
                         'completed' => $completed,
                         'operation' => $operation,
                     ],
-                    500
+                    $failure && $failure->get_error_code() === 'inventory_locked'
+                        ? 409
+                        : 500
                 );
             }
 

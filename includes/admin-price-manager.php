@@ -513,26 +513,6 @@ final class TCS_Admin_Price_Manager {
                         $original = $change['record'];
                         $id = (int) $original['id'];
 
-                        clean_post_cache($id);
-
-                        $current = self::record($id, $owner);
-
-                        // Reject records modified after the preview.
-                        if (
-                            $current === null
-                            || $current['product_id']
-                                !== $original['product_id']
-                            || $current['condition']
-                                !== $original['condition']
-                            || $current['price']
-                                !== $original['price']
-                            || $current['qty']
-                                !== $original['qty']
-                        ) {
-                            $skipped++;
-                            continue;
-                        }
-
                         $new_price = self::normalize_price(
                             $change['new_price']
                         );
@@ -544,24 +524,26 @@ final class TCS_Admin_Price_Manager {
 
                         $result = tci_with_inventory_lock(
                             $id,
-                            function () use ( $id, $new_price, $original ) {
-
+                            function () use ($id, $owner, $new_price, $original) {
+                        
                                 clean_post_cache($id);
                         
-                                $current_price = get_post_meta(
-                                    $id,
-                                    'price',
-                                    true
-                                );
+                                $current = self::record($id, $owner);
                         
-                                if ( (string) $current_price !== (string) $original['price'] ) {
+                                if (
+                                    $current === null
+                                    || $current['product_id'] !== $original['product_id']
+                                    || $current['condition'] !== $original['condition']
+                                    || $current['price'] !== $original['price']
+                                    || $current['qty'] !== $original['qty']
+                                ) {
                                     return new WP_Error(
                                         'stale_inventory_price',
-                                        'The price has changed since it was retrieved.'
+                                        'The collection entry has changed since the preview.'
                                     );
                                 }
                         
-                                if ( (string) $current_price === (string) $new_price ) {
+                                if ($current['price'] === $new_price) {
                                     return true;
                                 }
                         

@@ -1095,10 +1095,7 @@ add_action(
         $user_id = get_current_user_id();
 
         if (!$user_id) {
-            wp_send_json_error(
-                'Not logged in.',
-                401
-            );
+            wp_send_json_error('Not logged in.', 401);
         }
 
         $post_id = isset($_POST['post_id'])
@@ -1112,78 +1109,85 @@ add_action(
             );
         }
 
-        $post = get_post($post_id);
+        $result = tci_with_inventory_lock(
+            $post_id,
+            static function () use ($post_id, $user_id) {
 
-        if (
-            !$post ||
-            $post->post_type !== 'collection' ||
-            (int) $post->post_author !== $user_id ||
-            !TCS_Collection_Access::permits($user_id, $post_id)
-        ) {
-            wp_send_json_error(
-                'Unauthorized.',
-                403
-            );
-        }
+                clean_post_cache($post_id);
+                TCS_Collection_Access::reset();
 
-        /*
-         * Capture taxonomy term IDs BEFORE deleting the post.
-         *
-         * Once wp_delete_post() runs, these relationships disappear.
-         */
-        $terms_to_check = [];
+                $post = get_post($post_id);
 
-        foreach (
-            [
-                'publisher',
-                'comic_genre',
-            ] as $taxonomy
-        ) {
+                if (
+                    !$post ||
+                    $post->post_type !== 'collection' ||
+                    (int) $post->post_author !== $user_id ||
+                    !TCS_Collection_Access::permits($user_id, $post_id)
+                ) {
+                    return new WP_Error(
+                        'inventory_unavailable',
+                        'Unauthorized.'
+                    );
+                }
 
-            $term_ids = wp_get_object_terms(
-                $post_id,
-                $taxonomy,
-                [
-                    'fields' => 'ids',
-                ]
-            );
+                // Capture taxonomy relationships before deletion.
+                $terms_to_check = [];
 
-            if (is_wp_error($term_ids)) {
-                wp_send_json_error(
-                    'Could not read collection taxonomy data.',
-                    500
+                foreach (['publisher', 'comic_genre'] as $taxonomy) {
+
+                    $term_ids = wp_get_object_terms(
+                        $post_id,
+                        $taxonomy,
+                        ['fields' => 'ids']
+                    );
+
+                    if (is_wp_error($term_ids)) {
+                        return new WP_Error(
+                            'inventory_taxonomy_failed',
+                            'Could not read collection taxonomy data.'
+                        );
+                    }
+
+                    $terms_to_check[$taxonomy] = array_map(
+                        'absint',
+                        $term_ids
+                    );
+                }
+
+                if (!wp_delete_post($post_id, true)) {
+                    return new WP_Error(
+                        'inventory_delete_failed',
+                        'Could not remove the comic from your collection.'
+                    );
+                }
+
+                tcs_cleanup_orphaned_collection_terms(
+                    $terms_to_check
                 );
+
+                return true;
+            }
+        );
+
+        if (is_wp_error($result)) {
+
+            $status = 500;
+
+            switch ($result->get_error_code()) {
+                case 'inventory_locked':
+                    $status = 409;
+                    break;
+
+                case 'inventory_unavailable':
+                    $status = 403;
+                    break;
             }
 
-            $terms_to_check[$taxonomy] = array_map(
-                'absint',
-                $term_ids
-            );
-        }
-
-        /*
-         * Permanently remove the collection post.
-         * WordPress removes its taxonomy relationships and updates counts.
-         */
-        $deleted = wp_delete_post(
-            $post_id,
-            true
-        );
-
-        if (!$deleted) {
             wp_send_json_error(
-                'Could not remove the comic from your collection.',
-                500
+                $result->get_error_message(),
+                $status
             );
         }
-
-        /*
-         * Now that counts have changed, remove publisher/genre terms
-         * that are no longer used by any collection item.
-         */
-        tcs_cleanup_orphaned_collection_terms(
-            $terms_to_check
-        );
 
         do_action(
             'tcs_collection_value_changed',
