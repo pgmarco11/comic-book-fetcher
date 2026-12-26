@@ -38,6 +38,92 @@ add_action(
     2
 );
 
+/**
+ * Record collection valuation changes made through
+ * the native WordPress collection editor.
+ */
+function tcs_native_collection_meta_changed(
+    $meta_id,
+    $post_id,
+    $meta_key
+): void {
+
+    if (
+        !is_admin()
+        || !in_array($meta_key, ['price', 'qty'], true)
+    ) {
+        return;
+    }
+
+    // Exclude custom inventory, import and pricing AJAX requests.
+    if (wp_doing_ajax()) {
+
+        $action = $_REQUEST['action'] ?? '';
+
+        if (!in_array($action, ['add-meta', 'delete-meta'], true)) {
+            return;
+        }
+
+    } else {
+
+        global $pagenow;
+
+        if ($pagenow !== 'post.php') {
+            return;
+        }
+    }
+
+    $post = get_post($post_id);
+
+    if (
+        !$post
+        || $post->post_type !== 'collection'
+        || $post->post_status !== 'publish'
+        || !current_user_can('edit_post', $post_id)
+    ) {
+        return;
+    }
+
+    static $owners = [];
+
+    if (!$owners) {
+        add_action('shutdown', static function () use (&$owners) {
+
+            foreach (array_keys($owners) as $user_id) {
+                do_action(
+                    'tcs_collection_value_changed',
+                    (int) $user_id,
+                    'inventory_update'
+                );
+            }
+
+        });
+    }
+
+    $owners[(int) $post->post_author] = true;
+}
+
+add_action(
+    'added_post_meta',
+    'tcs_native_collection_meta_changed',
+    10,
+    3
+);
+
+add_action(
+    'updated_post_meta',
+    'tcs_native_collection_meta_changed',
+    10,
+    3
+);
+
+add_action(
+    'deleted_post_meta',
+    'tcs_native_collection_meta_changed',
+    10,
+    3
+);
+
 function tcs_inventory_view(): TCS_Collection_Inventory_View {
     static $instance;
     if (!$instance) {
