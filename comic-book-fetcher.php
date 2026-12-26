@@ -63,6 +63,7 @@ require_once COMICBOOKS_PLUGIN_DIR . 'includes/wish-list.php';
 require_once COMICBOOKS_PLUGIN_DIR . 'includes/comic-collection.php';
 require_once COMICBOOKS_PLUGIN_DIR . 'includes/creator-role-credits.php';
 require_once COMICBOOKS_PLUGIN_DIR . 'includes/collection-inventory.php';
+require_once COMICBOOKS_PLUGIN_DIR . 'includes/admin-price-manager.php';
 require_once COMICBOOKS_PLUGIN_DIR . 'includes/collection-transfer.php';
 require_once COMICBOOKS_PLUGIN_DIR . 'includes/collection-csv-export.php';
 require_once COMICBOOKS_PLUGIN_DIR . 'includes/reprint-links.php';
@@ -351,13 +352,23 @@ function comic_book_api_settings_page() {
     );
     // Metron and Comic Vine credentials.
     add_submenu_page(
-            'comicbooks-settings',
-            'Comic Books API Settings',
-            'API Settings',
-            'manage_options',
-            'comicbooks-settings',
-            'render_api_settings_page'
-    );    
+        'comicbooks-settings',
+        'Comic Books API Settings',
+        'API Settings',
+        'manage_options',
+        'comicbooks-settings',
+        'render_api_settings_page'
+    );
+
+    // Administrator collection price management.
+    add_submenu_page(
+        'comicbooks-settings',
+        'Collection Price Manager',
+        'Price Manager',
+        'manage_options',
+        'tcs-collection-price-manager',
+        [TCS_Admin_Price_Manager::class, 'render']
+    ); 
 }
 
 add_action(
