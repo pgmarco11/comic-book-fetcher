@@ -542,13 +542,49 @@ final class TCS_Admin_Price_Manager {
                             continue;
                         }
 
-                        $result = update_post_meta(
+                        $result = tci_with_inventory_lock(
                             $id,
-                            'price',
-                            $new_price,
-                            $original['price']
+                            function () use ( $id, $new_price, $original ) {
+
+                                clean_post_cache($id);
+                        
+                                $current_price = get_post_meta(
+                                    $id,
+                                    'price',
+                                    true
+                                );
+                        
+                                if ( (string) $current_price !== (string) $original['price'] ) {
+                                    return new WP_Error(
+                                        'stale_inventory_price',
+                                        'The price has changed since it was retrieved.'
+                                    );
+                                }
+                        
+                                if ( (string) $current_price === (string) $new_price ) {
+                                    return true;
+                                }
+                        
+                                return update_post_meta(
+                                    $id,
+                                    'price',
+                                    $new_price,
+                                    $original['price']
+                                );
+                            }
                         );
 
+                        if (is_wp_error($result)) {
+
+                            if ($result->get_error_code() === 'stale_inventory_price') {
+                                $skipped++;
+                            } else {
+                                $failed++;
+                            }
+                        
+                            continue;
+                        }
+                        
                         if ($result === false) {
                             $failed++;
                             continue;

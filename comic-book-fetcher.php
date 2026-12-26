@@ -29,6 +29,7 @@ require_once __DIR__ . '/includes/account-deletion.php';
 require_once __DIR__ . '/includes/embedded-billing.php';
 require_once __DIR__ . '/includes/series-header.php';
 require_once __DIR__ . '/includes/issue-pagination.php';
+require_once __DIR__ . '/includes/inventory-lock.php';
 
 function comicbooks_cv_worker(): TCS_CV_Issue_Worker {
     static $instance;
