@@ -333,6 +333,36 @@ class TCS_Collection_Transfer_Service {
         return $this->store->read_progress($token);
     }
 
+    private function record_import_valuation(array $progress): void {
+        $owners = [];
+    
+        foreach ($progress['results'] ?? [] as $result) {
+            if (($result['status'] ?? '') !== 'created') {
+                continue;
+            }
+    
+            $post = get_post(
+                absint($result['post_id'] ?? 0)
+            );
+    
+            if (
+                $post
+                && $post->post_type === 'collection'
+                && $post->post_status === 'publish'
+            ) {
+                $owners[(int) $post->post_author] = true;
+            }
+        }
+    
+        foreach (array_keys($owners) as $owner_id) {
+            do_action(
+                'tcs_collection_value_changed',
+                (int) $owner_id,
+                'collection_import'
+            );
+        }
+    }
+
     public function process_import_batch(
         string $token,
         int $limit = 3
@@ -360,34 +390,7 @@ class TCS_Collection_Transfer_Service {
                     ($before['state'] ?? '') !== 'complete'
                     && ($progress['state'] ?? '') === 'complete'
                 ) {
-                    $owners = [];
-                
-                    foreach ($progress['results'] ?? [] as $result) {
-                
-                        if (($result['status'] ?? '') !== 'created') {
-                            continue;
-                        }
-                
-                        $post = get_post(
-                            absint($result['post_id'] ?? 0)
-                        );
-                
-                        if (
-                            $post
-                            && $post->post_type === 'collection'
-                            && $post->post_status === 'publish'
-                        ) {
-                            $owners[(int) $post->post_author] = true;
-                        }
-                    }
-                
-                    foreach (array_keys($owners) as $owner_id) {
-                        do_action(
-                            'tcs_collection_value_changed',
-                            (int) $owner_id,
-                            'collection_import'
-                        );
-                    }
+                    $this->record_import_valuation($progress);
                 }
                 
                 return $progress;
@@ -493,12 +496,16 @@ class TCS_Collection_Transfer_Service {
     
                 $progress['state'] = 'cancelled';
                 $progress['last_error'] = '';
-    
-                return $this->store->save_progress(
+                
+                $progress = $this->store->save_progress(
                     $token,
                     $progress,
                     $lock
                 );
+                
+                $this->record_import_valuation($progress);
+                
+                return $progress;
             }
         );
     }
